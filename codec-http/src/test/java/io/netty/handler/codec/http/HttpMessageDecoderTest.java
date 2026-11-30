@@ -1048,4 +1048,436 @@ public class HttpMessageDecoderTest {
         Assert.assertNull(channel.readInbound());
         Assert.assertFalse(channel.finish());
     }
+
+    // ---------------------------------------------------------------------
+    // CVE-2026-33870 (GHSA-pwqr-wmgm-9rr8): chunk extensions must follow the
+    // grammar of RFC 9112 section 7.1, so that line breaks (or other control
+    // characters) hidden in a chunk extension, e.g. inside a quoted-string,
+    // cannot be used to smuggle a request past a front-end proxy.
+    // See https://w4ke.info/2025/10/29/funky-chunks-2.html
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsRequest() {
+        assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\" ;\t\"\r\n" + // chunk extension quote end
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsResponse() {
+        assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" ;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithLineBreaksInQuotedStringsRequest() {
+        // A front-end that parses the quoted-string through to its closing quote sees a single request whose
+        // body is "Y", while a lenient decoder would see a body of "X" followed by a smuggled "GET /two".
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\"\r\n" + // chunk extension quote start
+                "X\r\n" +
+                "0\r\n\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "\"\r\n" + // chunk extension quote end
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithLineBreaksInQuotedStringsResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\"\r\n" + // chunk extension quote start
+                "X\r\n" +
+                "0\r\n\r\n" +
+                "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "\"\r\n" + // chunk extension quote end
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithLineBreaksInQuotedStringsAdvisoryPoc() {
+        // The proof of concept of GHSA-pwqr-wmgm-9rr8: the "GET /smuggled" request is hidden inside what an
+        // RFC compliant parser sees as the value of the chunk extension.
+        assertChunkLineRejected(new HttpRequestDecoder(), "POST / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\"\r\n" +
+                "X\r\n" +
+                "0\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Length: 11\r\n\r\n" +
+                "\"\r\n" +
+                "Y\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsAndEscapesRequest() {
+        assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\" \\\";\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsAndEscapesResponse() {
+        assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" \\\";\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseMultipleChunkExtensionsWithTokenValuesRequest() {
+        // ';' must end a token value and start a new extension, not be treated as a token character.
+        assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;name1=val1;name2=val2\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseMultipleChunkExtensionsWithTokenValuesResponse() {
+        assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;name1=val1;name2=val2\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedLineBreakInQuotedStringsRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\" \\\n;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedLineBreakInQuotedStringsResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" \\\n;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedCarriageReturnInQuotedStringsRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\" \\\r;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedCarriageReturnInQuotedStringsResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" \\\r;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithLineBreaksInQuotedStringsSplitAcrossBuffersRequest() {
+        // The chunk line arrives one octet at a time, so it is re-read on every decode attempt and must still
+        // be rejected once the CR LF pair inside the open quoted-string arrives.
+        assertChunkLineRejectedByteByByte(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\"\r\n" +
+                "X\r\n" +
+                "0\r\n\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedCarriageReturnSplitAcrossBuffersResponse() {
+        assertChunkLineRejectedByteByByte(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" \\\r;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectControlCharacterInChunkExtensionsRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;\0a\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectControlCharacterInChunkExtensionsResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;\0a\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectControlCharacterInQuotedChunkExtensionValue() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\"\0\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithoutValueRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithoutValueResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustRejectUnterminatedQuotedStringInLastChunkExtensions() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "0;a=\"\\\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithObsTextInQuotedStringsRequest() {
+        assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\"é\\ÿ\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithObsTextInQuotedStringsResponse() {
+        assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\"é\\ÿ\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithoutValueRequest() {
+        assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                " 1 ;ext;\r\n" +
+                "Y\r\n" +
+                "0;last\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithoutValueResponse() {
+        assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                " 1 ;ext;\r\n" +
+                "Y\r\n" +
+                "0;last\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsSplitAcrossBuffersRequest() {
+        assertChunkLineAcceptedByteByByte(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1;a=\" \\\";\t\";b=c\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsSplitAcrossBuffersResponse() {
+        assertChunkLineAcceptedByteByByte(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1;a=\" \\\";\t\";b=c\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    @Test
+    public void lineLengthRestrictionMustNotApplyToChunkContentsRequest() {
+        lineLengthRestrictionMustNotApplyToChunkContents(new HttpRequestDecoder(), "POST /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n");
+    }
+
+    @Test
+    public void lineLengthRestrictionMustNotApplyToChunkContentsResponse() {
+        lineLengthRestrictionMustNotApplyToChunkContents(new HttpResponseDecoder(), "HTTP/1.1 200 OK\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonHexadecimalCharactersRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), "POST /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "test\r\n\r\n" +
+                "\r\n", NumberFormatException.class);
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonHexadecimalCharactersResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "test\r\n\r\n" +
+                "\r\n", NumberFormatException.class);
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonHexadecimalCharactersBeforeChunkExtensionsRequest() {
+        assertChunkLineRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1\0;a=b\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n", NumberFormatException.class);
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonHexadecimalCharactersBeforeChunkExtensionsResponse() {
+        assertChunkLineRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "1\0;a=b\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n", NumberFormatException.class);
+    }
+
+    private static void lineLengthRestrictionMustNotApplyToChunkContents(HttpMessageDecoder decoder, String head) {
+        char[] chars = new char[10000];
+        Arrays.fill(chars, 'a');
+        String content = new String(chars);
+        String messageStr = head +
+                Integer.toHexString(chars.length) + "\r\n" +
+                content + "\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertTrue(message.getDecoderResult().isSuccess()); // We parse the headers just fine.
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        int contentLength = 0;
+        for (;;) {
+            HttpChunk chunk = (HttpChunk) channel.readInbound();
+            Assert.assertNotNull(chunk);
+            DecoderResult dr = chunk.getDecoderResult();
+            if (dr.cause() != null) {
+                throw new AssertionError(dr.cause());
+            }
+            Assert.assertTrue(dr.isSuccess()); // And we parse the chunk.
+            if (chunk.isLast()) {
+                break;
+            }
+            contentLength += chunk.getContent().readableBytes();
+        }
+        Assert.assertEquals(chars.length, contentLength);
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    private static void assertChunkLineAccepted(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.ISO_8859_1)));
+        assertChunkLineAccepted(channel);
+    }
+
+    private static void assertChunkLineAcceptedByteByByte(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        writeInboundByteByByte(channel, messageStr);
+        assertChunkLineAccepted(channel);
+    }
+
+    private static void writeInboundByteByByte(EmbeddedByteChannel channel, String messageStr) {
+        ByteBuf buffer = Unpooled.copiedBuffer(messageStr, CharsetUtil.ISO_8859_1);
+        while (buffer.readable()) {
+            channel.writeInbound(Unpooled.wrappedBuffer(new byte[] { buffer.readByte() }));
+        }
+    }
+
+    private static void assertChunkLineAccepted(EmbeddedByteChannel channel) {
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertTrue(message.getDecoderResult().isSuccess()); // We parse the headers just fine.
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        HttpChunk chunk = (HttpChunk) channel.readInbound(); // And we parse the chunk.
+        DecoderResult dr = chunk.getDecoderResult();
+        if (dr.cause() != null) {
+            throw new AssertionError(dr.cause());
+        }
+        Assert.assertTrue(dr.isSuccess());
+        Assert.assertEquals("Y", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        HttpChunk last = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(last instanceof HttpChunkTrailer);
+        Assert.assertTrue(last.getDecoderResult().isSuccess());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    private static void assertChunkLineRejected(HttpMessageDecoder decoder, String messageStr) {
+        assertChunkLineRejected(decoder, messageStr, IllegalArgumentException.class);
+    }
+
+    private static void assertChunkLineRejected(
+            HttpMessageDecoder decoder, String messageStr, Class<? extends Exception> expectedCause) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.ISO_8859_1)));
+        assertOnlyMessageHeadDecoded(channel, expectedCause);
+    }
+
+    private static void assertChunkLineRejectedByteByByte(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        writeInboundByteByByte(channel, messageStr);
+        assertOnlyMessageHeadDecoded(channel, IllegalArgumentException.class);
+    }
+
+    private static void assertOnlyMessageHeadDecoded(
+            EmbeddedByteChannel channel, Class<? extends Exception> expectedCause) {
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertTrue(message.getDecoderResult().isSuccess()); // We parse the headers just fine.
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        // But parsing the chunk line must fail.
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertNotNull(chunk);
+        DecoderResult dr = chunk.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertEquals(expectedCause, dr.cause().getClass());
+        // The invalid chunk line produced no chunk data, and nothing after it (e.g. a smuggled message) is decoded.
+        Assert.assertEquals(0, chunk.getContent().readableBytes());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
 }
