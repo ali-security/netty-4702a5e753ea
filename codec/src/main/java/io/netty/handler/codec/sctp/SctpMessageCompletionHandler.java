@@ -29,9 +29,13 @@ import java.util.List;
 import java.util.Map;
 
 public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAdapter<SctpMessage> {
+    private static final int DEFAULT_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+
     private final Map<Integer, List<ByteBuf>> incompleteSctpMessages = new HashMap<Integer, List<ByteBuf>>();
     private final int maxIncompleteSctpMessages;
     private final int maxFragments;
+    private final int maxBufferedBytes;
+    private long bufferedBytes;
 
     public SctpMessageCompletionHandler() {
         this(128, 128);
@@ -44,6 +48,17 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
      * @param maxFragments              the maximum number of fragments per sctp message.
      */
     public SctpMessageCompletionHandler(int maxIncompleteSctpMessages, int maxFragments) {
+        this(maxIncompleteSctpMessages, maxFragments, DEFAULT_MAX_BUFFERED_BYTES);
+    }
+
+    /**
+     * Create a new instance.
+     *
+     * @param maxIncompleteSctpMessages the maximum number of incomplete sctp message inflight.
+     * @param maxFragments              the maximum number of fragments per sctp message.
+     * @param maxBufferedBytes          the maximum number of bytes buffered by incomplete sctp messages.
+     */
+    public SctpMessageCompletionHandler(int maxIncompleteSctpMessages, int maxFragments, int maxBufferedBytes) {
         if (maxIncompleteSctpMessages <= 0) {
             throw new IllegalArgumentException(
                     "maxIncompleteSctpMessages: " + maxIncompleteSctpMessages + " (expected: > 0)");
@@ -52,8 +67,13 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
             throw new IllegalArgumentException(
                     "maxFragments: " + maxFragments + " (expected: > 0)");
         }
+        if (maxBufferedBytes <= 0) {
+            throw new IllegalArgumentException(
+                    "maxBufferedBytes: " + maxBufferedBytes + " (expected: > 0)");
+        }
         this.maxIncompleteSctpMessages = maxIncompleteSctpMessages;
         this.maxFragments = maxFragments;
+        this.maxBufferedBytes = maxBufferedBytes;
     }
 
     @Override
@@ -75,19 +95,24 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
                     throw new CodecException(
                             "Too many incomplete sctp messages in flight: " + maxIncompleteSctpMessages);
                 }
+                checkBufferedBytes(byteBuf);
                 //first incomplete message
                 frag = new ArrayList<ByteBuf>();
                 frag.add(byteBuf);
+                bufferedBytes += byteBuf.readableBytes();
                 incompleteSctpMessages.put(streamIdentifier, frag);
             }
         } else {
             if (maxFragments <= frag.size()) {
                 throw new CodecException("Too many fragments for sctp message: " + maxFragments);
             }
+            checkBufferedBytes(byteBuf);
             frag.add(byteBuf);
+            bufferedBytes += byteBuf.readableBytes();
             if (isComplete) {
                 // Is complete so remove it.
                 incompleteSctpMessages.remove(streamIdentifier);
+                removeBufferedBytes(frag);
                 //last message to complete
                 SctpMessage assembledMsg = new SctpMessage(
                         protocolIdentifier,
@@ -95,6 +120,19 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
                         Unpooled.wrappedBuffer(frag.size(), frag.toArray(new ByteBuf[frag.size()])));
                 fireAssembledMessage(ctx, assembledMsg);
             }
+        }
+    }
+
+    private void checkBufferedBytes(ByteBuf byteBuf) {
+        int readableBytes = byteBuf.readableBytes();
+        if (readableBytes > maxBufferedBytes - bufferedBytes) {
+            throw new CodecException("Too many buffered bytes for incomplete sctp messages: " + maxBufferedBytes);
+        }
+    }
+
+    private void removeBufferedBytes(List<ByteBuf> buffers) {
+        for (ByteBuf buffer: buffers) {
+            bufferedBytes -= buffer.readableBytes();
         }
     }
 
@@ -106,12 +144,14 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
     @Override
     public void afterRemove(ChannelHandlerContext ctx) throws Exception {
         incompleteSctpMessages.clear();
+        bufferedBytes = 0;
         super.afterRemove(ctx);
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         incompleteSctpMessages.clear();
+        bufferedBytes = 0;
         super.channelInactive(ctx);
     }
 

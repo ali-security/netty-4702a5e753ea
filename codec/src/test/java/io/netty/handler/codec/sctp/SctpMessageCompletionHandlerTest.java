@@ -160,6 +160,126 @@ public class SctpMessageCompletionHandlerTest {
     }
 
     @Test
+    public void testBufferedBytesLimited() throws Exception {
+        SctpMessageCompletionHandler handler = new SctpMessageCompletionHandler(2, 2, 8);
+        EmbeddedMessageChannel channel = new EmbeddedMessageChannel(handler);
+        ByteBuf buffer = Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 });
+        ByteBuf buffer2 = Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 });
+        ByteBuf buffer3 = Unpooled.wrappedBuffer(new byte[] { 1 });
+
+        assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 1), buffer)));
+        assertEquals(4, bufferedBytes(handler));
+
+        assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 2), buffer2)));
+        assertEquals(8, bufferedBytes(handler));
+
+        try {
+            channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 1), buffer3));
+            fail();
+        } catch (CodecException e) {
+            assertTrue(e.getMessage().contains("Too many buffered bytes for incomplete sctp messages"));
+        }
+        // Nothing was assembled and forwarded.
+        assertNull(channel.readInbound());
+        // exceptionCaught closes the channel, triggering channelInactive which drops all buffered fragments
+        assertFalse(channel.isOpen());
+        assertTrue(incompleteSctpMessages(handler).isEmpty());
+        assertEquals(0, bufferedBytes(handler));
+
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testBufferedBytesReleasedAfterCompletion() throws Exception {
+        SctpMessageCompletionHandler handler = new SctpMessageCompletionHandler(2, 2, 8);
+        EmbeddedMessageChannel channel = new EmbeddedMessageChannel(handler);
+        ByteBuf buffer = Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 });
+        ByteBuf buffer2 = Unpooled.wrappedBuffer(new byte[] { 5, 6, 7, 8 });
+        ByteBuf buffer3 = Unpooled.wrappedBuffer(new byte[] { 9, 10, 11, 12, 13, 14, 15, 16 });
+
+        assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 1), buffer)));
+        assertTrue(channel.writeInbound(new SctpMessage(new TestMessageInfo(true, 1), buffer2)));
+        SctpMessage read = (SctpMessage) channel.readInbound();
+        assertEquals(8, read.getPayloadBuffer().readableBytes());
+        assertEquals(0, bufferedBytes(handler));
+
+        // The bytes of the completed message were released so a new fragment up to the limit is accepted.
+        assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 2), buffer3)));
+        assertEquals(1, incompleteSctpMessages(handler).size());
+        assertEquals(8, bufferedBytes(handler));
+
+        assertFalse(channel.finish());
+        assertTrue(incompleteSctpMessages(handler).isEmpty());
+        assertEquals(0, bufferedBytes(handler));
+    }
+
+    @Test
+    public void testBufferedBytesReleasedOnRemove() throws Exception {
+        SctpMessageCompletionHandler handler = new SctpMessageCompletionHandler(2, 2, 8);
+        EmbeddedMessageChannel channel = new EmbeddedMessageChannel(handler);
+        assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 1),
+                Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 }))));
+        assertEquals(4, bufferedBytes(handler));
+        channel.pipeline().remove(handler);
+        // afterRemove drops all buffered fragments
+        assertTrue(incompleteSctpMessages(handler).isEmpty());
+        assertEquals(0, bufferedBytes(handler));
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testDefaultBufferedBytesLimited() throws Exception {
+        // With the default limits (128 incomplete messages x 128 fragments) an unbounded peer could make the
+        // handler buffer gigabytes of fragments. The default buffered bytes limit is 16 MiB.
+        SctpMessageCompletionHandler handler = new SctpMessageCompletionHandler();
+        EmbeddedMessageChannel channel = new EmbeddedMessageChannel(handler);
+        byte[] chunk = new byte[1024 * 1024];
+        for (int i = 0; i < 16; i ++) {
+            assertFalse(channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 1),
+                    Unpooled.wrappedBuffer(chunk))));
+        }
+        assertEquals(16, incompleteSctpMessages(handler).get(1).size());
+        assertEquals(16 * 1024 * 1024, bufferedBytes(handler));
+
+        try {
+            channel.writeInbound(new SctpMessage(new TestMessageInfo(false, 2), Unpooled.wrappedBuffer(chunk)));
+            fail();
+        } catch (CodecException e) {
+            assertTrue(e.getMessage().contains("Too many buffered bytes for incomplete sctp messages"));
+        }
+        assertNull(channel.readInbound());
+        assertFalse(channel.isOpen());
+        assertTrue(incompleteSctpMessages(handler).isEmpty());
+        assertEquals(0, bufferedBytes(handler));
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testBufferedBytesFloodBounded() throws Exception {
+        // Even when exceptionCaught(...) is overridden to keep the channel open the number of
+        // bytes buffered for incomplete messages must never exceed the configured limit.
+        SctpMessageCompletionHandler handler = new NonClosingSctpMessageCompletionHandler(128, 128, 16);
+        EmbeddedMessageChannel channel = new EmbeddedMessageChannel(handler);
+        int rejected = 0;
+        for (int i = 0; i < 1000; i ++) {
+            try {
+                channel.writeInbound(new SctpMessage(new TestMessageInfo(false, i % 2),
+                        Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 })));
+            } catch (CodecException e) {
+                rejected ++;
+            }
+            assertTrue(bufferedBytes(handler) <= 16);
+        }
+        assertEquals(996, rejected);
+        assertEquals(2, incompleteSctpMessages(handler).size());
+        assertEquals(16, bufferedBytes(handler));
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+        assertTrue(incompleteSctpMessages(handler).isEmpty());
+        assertEquals(0, bufferedBytes(handler));
+    }
+
+    @Test
     public void testNotFragmented() {
         EmbeddedMessageChannel channel = new EmbeddedMessageChannel(new SctpMessageCompletionHandler());
         ByteBuf buffer = Unpooled.wrappedBuffer(new byte[] { 1, 2, 3, 4 });
@@ -235,6 +355,11 @@ public class SctpMessageCompletionHandlerTest {
         new SctpMessageCompletionHandler(1, 0);
     }
 
+    @Test(expected = IllegalArgumentException.class)
+    public void testBufferedBytesLimitMustBePositive() {
+        new SctpMessageCompletionHandler(1, 1, 0);
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<Integer, List<ByteBuf>> incompleteSctpMessages(SctpMessageCompletionHandler handler)
             throws Exception {
@@ -243,9 +368,20 @@ public class SctpMessageCompletionHandlerTest {
         return (Map<Integer, List<ByteBuf>>) field.get(handler);
     }
 
+    private static long bufferedBytes(SctpMessageCompletionHandler handler) throws Exception {
+        Field field = SctpMessageCompletionHandler.class.getDeclaredField("bufferedBytes");
+        field.setAccessible(true);
+        return field.getLong(handler);
+    }
+
     private static final class NonClosingSctpMessageCompletionHandler extends SctpMessageCompletionHandler {
         NonClosingSctpMessageCompletionHandler(int maxIncompleteSctpMessages, int maxFragments) {
             super(maxIncompleteSctpMessages, maxFragments);
+        }
+
+        NonClosingSctpMessageCompletionHandler(int maxIncompleteSctpMessages, int maxFragments,
+                                               int maxBufferedBytes) {
+            super(maxIncompleteSctpMessages, maxFragments, maxBufferedBytes);
         }
 
         @Override
