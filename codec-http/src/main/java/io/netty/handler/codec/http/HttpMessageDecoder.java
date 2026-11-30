@@ -122,6 +122,24 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
     private static final String PROP_DEFAULT_STRICT_LINE_PARSING =
             "io.netty.handler.codec.http.defaultStrictLineParsing";
 
+    private static final String PROP_RFC9112_TRANSFER_ENCODING =
+            "io.netty.handler.codec.http.rfc9112TransferEncoding";
+
+    private static final String TRANSFER_ENCODING_NOT_ALLOWED =
+            "The Transfer-Encoding header is only allowed in HTTP/1.1 or newer";
+
+    private static final String CONTENT_LENGTH_NOT_ALLOWED =
+            "Content-Length are not allowed in HTTP/1.1 messages that contains a Transfer-Encoding header.";
+
+    private static final String FINAL_TRANSFER_CODING_NOT_CHUNKED =
+            "The final transfer coding must be chunked for HTTP requests";
+
+    private static final String CHUNKED_NOT_LAST =
+            "chunked must be the last encoding present in the Transfer-Encoding header";
+
+    private static final String CHUNKED_APPLIED_MORE_THAN_ONCE =
+            "chunked transfer coding must not be applied more than once";
+
     private static final String INVALID_LINE_SEPARATOR =
             "HTTP start- and header field-lines must be terminated by a CR LF octet pair";
 
@@ -199,6 +217,11 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
     // Chunk-size lines and chunk delimiters are always parsed strictly.
     private final boolean strictLineParsing =
             SystemPropertyUtil.getBoolean(PROP_DEFAULT_STRICT_LINE_PARSING, true);
+    // Whether the Transfer-Encoding header is handled as specified by RFC 9112 (the default), that is messages
+    // with both Transfer-Encoding and Content-Length headers are rejected. When false, the RFC 7230 behavior of
+    // removing the Content-Length header is restored. See handleTransferEncodingChunkedWithContentLength(..).
+    private final boolean useRfc9112TransferEncoding =
+            SystemPropertyUtil.getBoolean(PROP_RFC9112_TRANSFER_ENCODING, true);
     private HttpMessage message;
     private ByteBuf content;
     private long chunkSize;
@@ -702,12 +725,47 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
 
         if (isContentAlwaysEmpty(message)) {
             message.setTransferEncoding(HttpTransferEncoding.SINGLE);
-            nextState = State.SKIP_CONTROL_CHARS;
-        } else if (HttpCodecUtil.isTransferEncodingChunked(message)) {
+            return State.SKIP_CONTROL_CHARS;
+        }
+        List<String> transferEncodingFields = message.getHeaders(HttpHeaders.Names.TRANSFER_ENCODING);
+        boolean hasTransferEncoding = !transferEncodingFields.isEmpty();
+        if (hasTransferEncoding &&
+                !HttpVersion.HTTP_1_1.equals(message.getProtocolVersion()) &&
+                useRfc9112TransferEncoding) {
+            // The Transfer-Encoding header is not permitted at all with HTTP protocols older than 1.1,
+            // and such requests must be rejected.
+            // See https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
+            throw new IllegalArgumentException(TRANSFER_ENCODING_NOT_ALLOWED);
+        }
+        // The 'chunked' transfer coding may appear anywhere in a comma-separated Transfer-Encoding
+        // field list, so it must be looked up per coding rather than by comparing whole field values.
+        boolean isTransferEncodingChunked = containsChunkedTransferCoding(transferEncodingFields);
+        // Unlike responses, requests without a final chunked coding cannot use connection close for framing.
+        // See https://datatracker.ietf.org/doc/html/rfc9112#section-6.3-4
+        if (hasTransferEncoding && !isTransferEncodingChunked && isDecodingRequest()) {
+            throw new IllegalArgumentException(FINAL_TRANSFER_CODING_NOT_CHUNKED);
+        }
+        if (isTransferEncodingChunked) {
+            // The "chunked must be the last encoding" rule (RFC 9112 6.1) is not specific to
+            // HTTP/1.1 -- it applies to any message that carries a Transfer-Encoding header at
+            // all. This validation must not be gated on the protocol version, since a decoder
+            // created while the io.netty.handler.codec.http.rfc9112TransferEncoding system property
+            // is set to false can still reach this point for HTTP/1.0 and other non-1.1 messages.
+            // See https://datatracker.ietf.org/doc/html/rfc9112#name-message-body-length
+            if (!isLastTransferEncodingChunked(transferEncodingFields)) {
+                throw new IllegalArgumentException(CHUNKED_NOT_LAST);
+            }
             if (!contentLengthHeaders.isEmpty() && HttpVersion.HTTP_1_1.equals(message.getProtocolVersion())) {
                 handleTransferEncodingChunkedWithContentLength(message);
             }
+            boolean chunkedFieldPresent = HttpCodecUtil.isTransferEncodingChunked(message);
             message.setTransferEncoding(HttpTransferEncoding.CHUNKED);
+            if (!chunkedFieldPresent) {
+                // setTransferEncoding() only recognizes a field that is exactly 'chunked' and appends
+                // another 'chunked' coding otherwise (e.g. after "gzip, chunked"), so that the message
+                // would claim 'chunked' was applied twice: keep the codings as they were received.
+                message.setHeader(HttpHeaders.Names.TRANSFER_ENCODING, transferEncodingFields);
+            }
             nextState = State.READ_CHUNK_SIZE;
         } else if (HttpHeaders.getContentLength(message, -1) >= 0) {
             nextState = State.READ_FIXED_LENGTH_CONTENT;
@@ -717,29 +775,111 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
         return nextState;
     }
 
+    private static boolean containsChunkedTransferCoding(List<String> transferEncodingFields) {
+        for (String value: transferEncodingFields) {
+            int start = 0;
+            for (;;) {
+                int comma = value.indexOf(',', start);
+                int end = comma == -1 ? value.length() : comma;
+                if (value.substring(start, end).trim().equalsIgnoreCase(HttpHeaders.Values.CHUNKED)) {
+                    return true;
+                }
+                if (comma == -1) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLastTransferEncodingChunked(List<String> transferEncodingFields) {
+        boolean chunkedSeen = false;
+        boolean lastChunked = false;
+        int chunkedLength = HttpHeaders.Values.CHUNKED.length();
+        for (String value: transferEncodingFields) {
+            int start = 0;
+            while (start <= value.length()) {
+                int comma = value.indexOf(',', start);
+                int end = comma == -1 ? value.length() : comma;
+                while (start < end && (value.charAt(start) == ' ' || value.charAt(start) == '\t')) {
+                    ++start;
+                }
+                while (end > start && (value.charAt(end - 1) == ' ' || value.charAt(end - 1) == '\t')) {
+                    --end;
+                }
+                if (start < end) {
+                    lastChunked = end - start == chunkedLength &&
+                            HttpHeaders.Values.CHUNKED.regionMatches(true, 0, value, start, chunkedLength);
+                    if (lastChunked) {
+                        if (chunkedSeen) {
+                            throw new IllegalArgumentException(CHUNKED_APPLIED_MORE_THAN_ONCE);
+                        }
+                        chunkedSeen = true;
+                    }
+                }
+                if (comma == -1) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        return lastChunked;
+    }
+
     /**
      * Invoked when a message with both a "Transfer-Encoding: chunked" and a "Content-Length" header field is detected.
-     * The default behavior is to <i>remove</i> the Content-Length field, but this method could be overridden
-     * to change the behavior (to, e.g., throw an exception and produce an invalid message).
+     * The default behavior is to reject the message by throwing an {@link IllegalArgumentException}, which produces
+     * a message with a failed {@link DecoderResult}, but this method could be overridden to change the behavior
+     * (to, e.g., remove the {@code Content-Length} header value).
      * <p>
-     * See: https://tools.ietf.org/html/rfc7230#section-3.3.3
+     * See: <a href="https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1-15">RFC 9112, Section 6.1-15</a>.
      * <pre>
-     *     If a message is received with both a Transfer-Encoding and a
-     *     Content-Length header field, the Transfer-Encoding overrides the
-     *     Content-Length.  Such a message might indicate an attempt to
-     *     perform request smuggling (Section 9.5) or response splitting
-     *     (Section 9.4) and ought to be handled as an error.  A sender MUST
-     *     remove the received Content-Length field prior to forwarding such
-     *     a message downstream.
+     *     A server MAY reject a request that contains both Content-Length and Transfer-Encoding
+     *     or process such a request in accordance with the Transfer-Encoding alone.
+     *     Regardless, the server MUST close the connection after responding to such a request
+     *     to avoid the potential attacks.
      * </pre>
-     * Also see:
-     * https://github.com/apache/tomcat/blob/b693d7c1981fa7f51e58bc8c8e72e3fe80b7b773/
-     * java/org/apache/coyote/http11/Http11Processor.java#L747-L755
-     * https://github.com/nginx/nginx/blob/0ad4393e30c119d250415cb769e3d8bc8dce5186/
-     * src/http/ngx_http_request.c#L1946-L1953
+     * Since Netty itself cannot track the request/response pairing, it cannot guarantee that the connection is closed
+     * immediately after the response is sent. As such, it is safer to immediately reject the request.
+     * <p>
+     * <strong>Note:</strong> RFC 7230 (the previous HTTP/1.1 RFC) allowed the {@code Content-Length} header to simply
+     * be ignored, in the presence of a {@code Transfer-Encoding} header, but this practice is now obsolete
+     * and considered unsafe.
+     * The RFC 7230 behavior can be restored in the following ways:
+     * <ul>
+     *     <li>
+     *         Process-wide, by setting the {@code io.netty.handler.codec.http.rfc9112TransferEncoding} system
+     *         property to {@code false}. The {@code Content-Length} header is then removed, and the
+     *         {@code Connection: close} header is set on requests.
+     *     </li>
+     *     <li>
+     *         Hard-coded for a specific decoder, by overriding this method with an implementation like the following:
+     *         <pre>
+     * &#64;Override
+     * protected void handleTransferEncodingChunkedWithContentLength(HttpMessage message) {
+     *     message.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
+     * }
+     *         </pre>
+     *     </li>
+     * </ul>
+     * <p>
+     * <strong>Note:</strong> This method is only called for {@code HTTP/1.1} messages. Under the default
+     * configuration, earlier HTTP protocol versions carrying a {@code Transfer-Encoding} header are rejected before
+     * reaching this point. However, if the {@code io.netty.handler.codec.http.rfc9112TransferEncoding} system
+     * property is set to {@code false} (see above), that rejection does not happen: a non-{@code HTTP/1.1} message
+     * can then carry {@code Transfer-Encoding} without being rejected for it, though this method specifically
+     * remains {@code HTTP/1.1}-only and is not invoked for such messages.
      */
     protected void handleTransferEncodingChunkedWithContentLength(HttpMessage message) {
-        message.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
+        if (useRfc9112TransferEncoding) {
+            throw new IllegalArgumentException(CONTENT_LENGTH_NOT_ALLOWED);
+        } else {
+            message.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
+            if (isDecodingRequest()) {
+                HttpHeaders.setKeepAlive(message, false);
+            }
+        }
     }
 
     private HttpChunkTrailer readTrailingHeaders(ByteBuf buffer) {

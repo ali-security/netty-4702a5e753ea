@@ -127,23 +127,84 @@ public class HttpMessageDecoderTest {
     }
 
     @Test
-    public void testContentLengthHeaderAndChunked() {
+    public void testContentLengthHeaderAndChunkedHttp11() {
         String requestStr = "POST / HTTP/1.1\r\n" +
                 "Host: example.com\r\n" +
                 "Connection: close\r\n" +
                 "Content-Length: 5\r\n" +
                 "Transfer-Encoding: chunked\r\n\r\n" +
                 "0\r\n\r\n";
+        assertContentLengthNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
 
-        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp11RFC7230() {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRfc7230Decoder(true));
         Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
         HttpRequest request = (HttpRequest) channel.readInbound();
         Assert.assertTrue(request.getDecoderResult().isSuccess());
         Assert.assertEquals(HttpHeaders.Values.CHUNKED, request.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
         Assert.assertFalse(request.containsHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        // The connection must be closed after responding to such a request.
+        Assert.assertEquals(HttpHeaders.Values.CLOSE, request.getHeader(HttpHeaders.Names.CONNECTION));
+        Assert.assertFalse(HttpHeaders.isKeepAlive(request));
         HttpChunk chunk = (HttpChunk) channel.readInbound();
         Assert.assertTrue(chunk.isLast());
         Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp10() {
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Connection: close\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testResponseContentLengthHeaderAndChunkedHttp11() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Connection: close\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertContentLengthNotAllowed(new HttpResponseDecoder(), responseStr);
+    }
+
+    @Test
+    public void testResponseContentLengthHeaderAndChunkedHttp11RFC7230() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRfc7230Decoder(false));
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertTrue(response.getDecoderResult().isSuccess());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, response.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        Assert.assertFalse(response.containsHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.isLast());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testResponseContentLengthHeaderAndChunkedHttp10() {
+        String responseStr = "HTTP/1.0 200 OK\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpResponseDecoder(), responseStr);
     }
 
     @Test
@@ -1479,5 +1540,528 @@ public class HttpMessageDecoderTest {
         Assert.assertEquals(0, chunk.getContent().readableBytes());
         Assert.assertNull(channel.readInbound());
         Assert.assertFalse(channel.finish());
+    }
+
+    // ---------------------------------------------------------------------
+    // CVE-2026-42581 (GHSA-xxqh-mfjm-7mv9): RFC 9112 does not allow the
+    // Transfer-Encoding header in messages older than HTTP/1.1, and an
+    // HTTP/1.1 message carrying both Transfer-Encoding and Content-Length is
+    // rejected instead of having its Content-Length silently removed, so that
+    // Netty and a front-end proxy cannot disagree on where a message ends.
+    // See https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
+    // ---------------------------------------------------------------------
+
+    private static final String RFC9112_TRANSFER_ENCODING_PROPERTY =
+            "io.netty.handler.codec.http.rfc9112TransferEncoding";
+    private static final String TRANSFER_ENCODING_NOT_ALLOWED =
+            "The Transfer-Encoding header is only allowed in HTTP/1.1 or newer";
+    private static final String CONTENT_LENGTH_NOT_ALLOWED =
+            "Content-Length are not allowed in HTTP/1.1 messages that contains a Transfer-Encoding header.";
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp11Smuggling() {
+        // A front-end framing by the Content-Length sees one request, while the chunked framing ends right
+        // before the smuggled one.
+        String body = "0\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                body;
+        assertContentLengthNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp11SmugglingSplitAcrossBuffers() {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Content-Length: 6\r\n\r\n" +
+                "0\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        writeInboundByteByByte(channel, requestStr);
+        assertMessageRejected(channel, CONTENT_LENGTH_NOT_ALLOWED);
+    }
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp10Smuggling() {
+        // Content-Length says there is no body, while the chunked body carries a second request.
+        String smuggled = "GET /smuggled HTTP/1.0\r\n" +
+                "Host: example.com\r\n\r\n";
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 0\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                Integer.toHexString(smuggled.length()) + "\r\n" +
+                smuggled + "\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testTransferEncodingAndContentLengthHttp10DoesNotAllowRequestSmuggling() {
+        // Content-Length says there is no body, while the chunked body carries "GPOST".
+        String requestStr = "POST /api HTTP/1.0\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Content-Length: 0\r\n\r\n" +
+                "5\r\n" +
+                "GPOST\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testTransferEncodingHttp10() {
+        // A front-end that ignores the Transfer-Encoding of an HTTP/1.0 request sees no body, and would treat
+        // the chunked body as the next request.
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testTransferEncodingHttp10Response() {
+        String responseStr = "HTTP/1.0 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpResponseDecoder(), responseStr);
+    }
+
+    @Test
+    public void testTransferEncodingWithoutChunkedHttp10Response() {
+        String responseStr = "HTTP/1.0 200 OK\r\n" +
+                "Transfer-Encoding: gzip\r\n\r\n" +
+                "hello";
+        assertTransferEncodingNotAllowed(new HttpResponseDecoder(), responseStr);
+    }
+
+    @Test
+    public void testTransferEncodingHttp09() {
+        String requestStr = "POST / HTTP/0.9\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testTransferEncodingHttp10RFC7230() {
+        // The RFC 9112 checks can be turned off process-wide.
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRfc7230Decoder(true));
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertSame(HttpTransferEncoding.CHUNKED, request.getTransferEncoding());
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testChunkedHttp11WithoutContentLength() {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n\r\n";
+        assertChunkedMessageAccepted(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testChunkedHttp11WithoutContentLengthResponse() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n\r\n";
+        assertChunkedMessageAccepted(new HttpResponseDecoder(), responseStr);
+    }
+
+    @Test
+    public void testContentLengthHttp10WithoutTransferEncoding() {
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 1\r\n\r\n" +
+                "a";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals("a", request.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp11Rfc7230Override() {
+        // The RFC 7230 behaviour can still be restored by overriding handleTransferEncodingChunkedWithContentLength.
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRfc7230RequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, request.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        Assert.assertFalse(request.containsHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testContentLengthHeaderAndChunkedHttp10Rfc7230Override() {
+        // Overriding handleTransferEncodingChunkedWithContentLength never makes Transfer-Encoding legal
+        // before HTTP/1.1.
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        assertTransferEncodingNotAllowed(newRfc7230RequestDecoder(), requestStr);
+    }
+
+    private static HttpRequestDecoder newRfc7230RequestDecoder() {
+        return new HttpRequestDecoder() {
+            @Override
+            protected void handleTransferEncodingChunkedWithContentLength(HttpMessage message) {
+                message.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
+            }
+        };
+    }
+
+    private static HttpMessageDecoder newRfc7230Decoder(boolean request) {
+        String old = System.setProperty(RFC9112_TRANSFER_ENCODING_PROPERTY, "false");
+        try {
+            return request ? new HttpRequestDecoder() : new HttpResponseDecoder();
+        } finally {
+            if (old == null) {
+                System.clearProperty(RFC9112_TRANSFER_ENCODING_PROPERTY);
+            } else {
+                System.setProperty(RFC9112_TRANSFER_ENCODING_PROPERTY, old);
+            }
+        }
+    }
+
+    private static void assertChunkedMessageAccepted(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertTrue(message.getDecoderResult().isSuccess());
+        Assert.assertSame(HttpTransferEncoding.CHUNKED, message.getTransferEncoding());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    private static void assertTransferEncodingNotAllowed(HttpMessageDecoder decoder, String messageStr) {
+        assertMessageRejected(decoder, messageStr, TRANSFER_ENCODING_NOT_ALLOWED);
+    }
+
+    private static void assertContentLengthNotAllowed(HttpMessageDecoder decoder, String messageStr) {
+        assertMessageRejected(decoder, messageStr, CONTENT_LENGTH_NOT_ALLOWED);
+    }
+
+    private static void assertMessageRejected(HttpMessageDecoder decoder, String messageStr, String expectedMessage) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        assertMessageRejected(channel, expectedMessage);
+    }
+
+    private static void assertMessageRejected(EmbeddedByteChannel channel, String expectedMessage) {
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertNotNull(message);
+        DecoderResult dr = message.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals(expectedMessage, dr.cause().getMessage());
+        // Neither the body of the rejected message nor anything after it (e.g. a smuggled message) is decoded.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    // ---------------------------------------------------------------------
+    // CVE-2026-42585: Transfer-Encoding framing must follow RFC 9112. A
+    // request whose final transfer coding is not 'chunked' must be rejected,
+    // 'chunked' must be the last coding and must not be applied more than
+    // once, and a 'chunked' coding inside a comma-separated list must be
+    // honoured for framing.
+    // See https://datatracker.ietf.org/doc/html/rfc9112#name-message-body-length
+    // ---------------------------------------------------------------------
+
+    private static final String FINAL_TRANSFER_CODING_NOT_CHUNKED =
+            "The final transfer coding must be chunked for HTTP requests";
+    private static final String CHUNKED_NOT_LAST =
+            "chunked must be the last encoding present in the Transfer-Encoding header";
+    private static final String CHUNKED_APPLIED_MORE_THAN_ONCE =
+            "chunked transfer coding must not be applied more than once";
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedIdentity() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked, identity\r\nContent-Length: 1\r\n",
+                CHUNKED_NOT_LAST);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedThenGzipField() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+                CHUNKED_NOT_LAST);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedGzipTrailingComma() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked, gzip,\r\n", CHUNKED_NOT_LAST);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedXchunked() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked, xchunked\r\n", CHUNKED_NOT_LAST);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingGzipOnly() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: gzip\r\n", FINAL_TRANSFER_CODING_NOT_CHUNKED);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingSpaceSeparated() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked gzip\r\nContent-Length: 1\r\n",
+                FINAL_TRANSFER_CODING_NOT_CHUNKED);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedTwice() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked, chunked\r\n", CHUNKED_APPLIED_MORE_THAN_ONCE);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedGzipChunked() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked, gzip, chunked\r\n",
+                CHUNKED_APPLIED_MORE_THAN_ONCE);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedTwiceInSeparateFields() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                CHUNKED_APPLIED_MORE_THAN_ONCE);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedTwiceMixedCase() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: Chunked, , CHUNKED,\r\n",
+                CHUNKED_APPLIED_MORE_THAN_ONCE);
+    }
+
+    @Test
+    public void testInvalidTransferEncodingFramingChunkedWithParameter() {
+        testInvalidTransferEncodingFraming("Transfer-Encoding: chunked;foo=bar\r\n",
+                FINAL_TRANSFER_CODING_NOT_CHUNKED);
+    }
+
+    private static void testInvalidTransferEncodingFraming(String headers, String expectedMessage) {
+        Throwable cause = testInvalidHeaders0("GET /some/path HTTP/1.1\r\n" + headers + "Host: netty.io\r\n\r\n");
+        Assert.assertEquals(expectedMessage, cause.getMessage());
+    }
+
+    @Test
+    public void testChunkedLastInMultiLineTransferEncoding() {
+        testChunkedLastInMultiLineTransferEncoding(
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n");
+    }
+
+    @Test
+    public void testChunkedLastInMultiLineTransferEncodingTrailingComma() {
+        testChunkedLastInMultiLineTransferEncoding(
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked,\r\n");
+    }
+
+    @Test
+    public void testChunkedLastInMultiLineTransferEncodingEmptyCodings() {
+        testChunkedLastInMultiLineTransferEncoding(
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: , \t,\r\n");
+    }
+
+    private static void testChunkedLastInMultiLineTransferEncoding(String transferEncodingHeaders) {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                transferEncodingHeaders +
+                "Host: netty.io\r\n\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertSame(HttpTransferEncoding.CHUNKED, request.getTransferEncoding());
+        Assert.assertEquals(2, request.getHeaders(HttpHeaders.Names.TRANSFER_ENCODING).size());
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    // A 'chunked' coding that is not the last one must never be used for framing, whatever the
+    // protocol version: the check also applies to the HTTP/1.0 messages that are accepted with a
+    // Transfer-Encoding header when the RFC 9112 checks are turned off process-wide.
+    @Test
+    public void testChunkedNotLastInTransferEncodingHttp10RFC7230() {
+        String requestStr = "GET /some/path HTTP/1.0\r\n" +
+                "Transfer-Encoding: chunked, identity\r\n" +
+                "Content-Length: 1\r\n" +
+                "Host: netty.io\r\n\r\n" +
+                "a";
+        Throwable cause = testInvalidHeaders0((HttpRequestDecoder) newRfc7230Decoder(true), requestStr);
+        Assert.assertEquals(CHUNKED_NOT_LAST, cause.getMessage());
+    }
+
+    // Companion to the test above: confirms the fix isn't tied to identity being a no-op
+    // by using a real trailing encoding (gzip) instead.
+    @Test
+    public void testChunkedNotLastInTransferEncodingHttp10RFC7230NonNoOpEncoding() {
+        String requestStr = "GET /some/path HTTP/1.0\r\n" +
+                "Transfer-Encoding: chunked, gzip\r\n" +
+                "Content-Length: 1\r\n" +
+                "Host: netty.io\r\n\r\n" +
+                "a";
+        Throwable cause = testInvalidHeaders0((HttpRequestDecoder) newRfc7230Decoder(true), requestStr);
+        Assert.assertEquals(CHUNKED_NOT_LAST, cause.getMessage());
+    }
+
+    // Requests can never be delimited by closing the connection, whatever the protocol version.
+    @Test
+    public void testTransferEncodingWithoutChunkedHttp10RFC7230() {
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: gzip\r\n\r\n" +
+                "hello";
+        assertMessageRejected(newRfc7230Decoder(true), requestStr, FINAL_TRANSFER_CODING_NOT_CHUNKED);
+    }
+
+    @Test
+    public void testTransferEncodingWithoutChunkedSmuggling() {
+        // A decoder that takes a request without a final chunked coding as having no body would decode
+        // its body as a second, smuggled request.
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: gzip\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        assertMessageRejected(new HttpRequestDecoder(), requestStr, FINAL_TRANSFER_CODING_NOT_CHUNKED);
+    }
+
+    // A final 'chunked' coding inside a comma-separated list must frame the body as chunked.
+    @Test
+    public void testChunkedLastInCommaSeparatedTransferEncoding() {
+        String requestStr = "POST /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding: gzip, chunked\r\n" +
+                "Host: netty.io\r\n\r\n" +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertSame(HttpTransferEncoding.CHUNKED, request.getTransferEncoding());
+        // The codings are kept as received, without a second 'chunked' coding appended.
+        Assert.assertEquals(Collections.singletonList("gzip, chunked"),
+                request.getHeaders(HttpHeaders.Names.TRANSFER_ENCODING));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    // ... and must never fall back to the Content-Length framing: since CVE-2026-42581 a
+    // Content-Length next to the Transfer-Encoding header gets the message rejected.
+    @Test
+    public void testChunkedLastInCommaSeparatedTransferEncodingWithContentLength() {
+        String requestStr = "POST /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding: gzip, chunked\r\n" +
+                "Content-Length: 5\r\n" +
+                "Host: netty.io\r\n\r\n" +
+                "0\r\n\r\n";
+        assertContentLengthNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testChunkedLastInCommaSeparatedTransferEncodingSmuggling() {
+        // A front-end honouring the final chunked coding sees a single request, while Content-Length framing
+        // ends right after the chunk-size line and decodes the chunk data as a second, smuggled request.
+        String smuggled = "GET /smuggled HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        String chunkSizeLine = Integer.toHexString(smuggled.length()) + "\r\n";
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: " + chunkSizeLine.length() + "\r\n" +
+                "Transfer-Encoding: gzip, chunked\r\n\r\n" +
+                chunkSizeLine +
+                smuggled + "\r\n" +
+                "0\r\n\r\n";
+        assertContentLengthNotAllowed(new HttpRequestDecoder(), requestStr);
+    }
+
+    @Test
+    public void testResponseChunkedNotLastInTransferEncoding() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked, gzip\r\n\r\n";
+        Throwable cause = testInvalidResponseHeaders0(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII));
+        Assert.assertEquals(CHUNKED_NOT_LAST, cause.getMessage());
+    }
+
+    @Test
+    public void testResponseChunkedLastInCommaSeparatedTransferEncoding() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: gzip, chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertTrue(response.getDecoderResult().isSuccess());
+        Assert.assertSame(HttpTransferEncoding.CHUNKED, response.getTransferEncoding());
+        Assert.assertTrue(((HttpChunk) channel.readInbound()).isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    // Unlike requests, responses may be delimited by closing the connection, so a
+    // final transfer coding other than 'chunked' is not rejected for them.
+    @Test
+    public void testResponseTransferEncodingWithoutChunked() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Connection: close\r\n" +
+                "Transfer-Encoding: gzip\r\n\r\n" +
+                "hello";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertTrue(response.getDecoderResult().isSuccess());
+        Assert.assertEquals("gzip", response.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        Assert.assertFalse(response.containsHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertEquals("hello", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        channel.finish();
     }
 }

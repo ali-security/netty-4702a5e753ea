@@ -62,6 +62,44 @@ public class HttpServerCodecTest {
         Assert.assertEquals(offeredContentLength, totalBytesPolled);
     }
 
+    @Test
+    public void testRequestWithBothTransferEncodingAndContentLengthRejected() {
+        // We reject these requests by default (CVE-2026-42581).
+        EmbeddedByteChannel ch = new EmbeddedByteChannel(new HttpServerCodec());
+
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+
+        Assert.assertTrue(ch.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        HttpRequest request = (HttpRequest) ch.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isFailure());
+        Assert.assertTrue(request.getDecoderResult().cause() instanceof IllegalArgumentException);
+        Assert.assertNull(ch.readInbound());
+        Assert.assertFalse(ch.finish());
+    }
+
+    @Test
+    public void testHttp10RequestWithTransferEncodingRejected() {
+        EmbeddedByteChannel ch = new EmbeddedByteChannel(new HttpServerCodec());
+
+        String requestStr = "POST / HTTP/1.0\r\n" +
+                "Host: example.com\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+
+        Assert.assertTrue(ch.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        HttpRequest request = (HttpRequest) ch.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isFailure());
+        Assert.assertTrue(request.getDecoderResult().cause() instanceof IllegalArgumentException);
+        Assert.assertNull(ch.readInbound());
+        Assert.assertFalse(ch.finish());
+    }
+
     private static ByteBuf prepareDataChunk(int size) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < size; ++i) {
