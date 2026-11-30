@@ -142,9 +142,10 @@ public class HttpClientCodec extends CombinedChannelHandler {
         @Override
         protected boolean isContentAlwaysEmpty(HttpMessage msg) {
             final int statusCode = ((HttpResponse) msg).getStatus().getCode();
-            if (statusCode == 100) {
-                // 100-continue response should be excluded from paired comparison.
-                return true;
+            if (statusCode >= 100 && statusCode < 200) {
+                // An informational response (e.g. 100-continue) should be excluded from paired comparison.
+                // Just delegate to super method which has all the needed handling.
+                return super.isContentAlwaysEmpty(msg);
             }
 
             // Get the method of the HTTP request that corresponds to the
