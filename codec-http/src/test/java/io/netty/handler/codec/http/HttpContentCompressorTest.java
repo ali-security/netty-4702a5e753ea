@@ -15,6 +15,8 @@
  */
 package io.netty.handler.codec.http;
 
+import io.netty.channel.embedded.EmbeddedMessageChannel;
+import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.compression.ZlibWrapper;
 
 import org.junit.Assert;
@@ -56,5 +58,70 @@ public class HttpContentCompressorTest {
             }
             Assert.assertEquals(contentEncoding, targetEncoding);
         }
+    }
+
+    @Test
+    public void testPipelineDepthLimited() throws Exception {
+        EmbeddedMessageChannel ch = new EmbeddedMessageChannel(new HttpContentCompressor(6, 15, 8, 2));
+        Assert.assertTrue(ch.writeInbound(newRequest()));
+        Assert.assertTrue(ch.writeInbound(newRequest()));
+
+        try {
+            ch.writeInbound(newRequest());
+            Assert.fail();
+        } catch (DecoderException e) {
+            Assert.assertTrue(e.getCause() instanceof IllegalStateException);
+        }
+
+        // Only the requests within the limit must have been forwarded.
+        Assert.assertNotNull(ch.readInbound());
+        Assert.assertNotNull(ch.readInbound());
+        Assert.assertNull(ch.readInbound());
+
+        // Once a response is written, a new pipelined request is accepted again.
+        Assert.assertTrue(ch.writeOutbound(new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK)));
+        Assert.assertNotNull(ch.readOutbound());
+        Assert.assertTrue(ch.writeInbound(newRequest()));
+        Assert.assertNotNull(ch.readInbound());
+
+        Assert.assertFalse(ch.finish());
+    }
+
+    @Test
+    public void testDefaultPipelineDepthLimited() throws Exception {
+        EmbeddedMessageChannel ch = new EmbeddedMessageChannel(new HttpContentCompressor());
+        for (int i = 0; i < HttpContentEncoder.DEFAULT_MAX_PIPELINE_DEPTH; i++) {
+            ch.writeInbound(newRequest());
+        }
+
+        try {
+            ch.writeInbound(newRequest());
+            Assert.fail();
+        } catch (DecoderException e) {
+            Assert.assertTrue(e.getCause() instanceof IllegalStateException);
+        }
+
+        int forwarded = 0;
+        while (ch.readInbound() != null) {
+            forwarded++;
+        }
+        Assert.assertEquals(HttpContentEncoder.DEFAULT_MAX_PIPELINE_DEPTH, forwarded);
+        Assert.assertFalse(ch.finish());
+    }
+
+    @Test
+    public void testInvalidMaxPipelineDepth() throws Exception {
+        try {
+            new HttpContentCompressor(6, 15, 8, 0);
+            Assert.fail();
+        } catch (IllegalArgumentException e) {
+            // Expected
+        }
+    }
+
+    private static HttpRequest newRequest() {
+        HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+        request.setHeader(HttpHeaders.Names.ACCEPT_ENCODING, "gzip");
+        return request;
     }
 }

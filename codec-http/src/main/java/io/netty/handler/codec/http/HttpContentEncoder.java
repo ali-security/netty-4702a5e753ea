@@ -48,6 +48,9 @@ import java.util.Queue;
  */
 public abstract class HttpContentEncoder extends MessageToMessageCodec<HttpMessage, HttpMessage, Object, Object> {
 
+    public static final int DEFAULT_MAX_PIPELINE_DEPTH = 128;
+
+    private final int maxPipelineDepth;
     private final Queue<String> acceptEncodingQueue = new ArrayDeque<String>();
     private EmbeddedByteChannel encoder;
 
@@ -55,14 +58,33 @@ public abstract class HttpContentEncoder extends MessageToMessageCodec<HttpMessa
      * Creates a new instance.
      */
     protected HttpContentEncoder() {
+        this(DEFAULT_MAX_PIPELINE_DEPTH);
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param maxPipelineDepth
+     *        the maximum number of pipelined requests whose responses have not
+     *        been written yet.  The default value is {@link #DEFAULT_MAX_PIPELINE_DEPTH}.
+     */
+    protected HttpContentEncoder(int maxPipelineDepth) {
         super(
                 new Class<?>[] { HttpMessage.class },
                 new Class<?>[] { HttpObject.class });
+        if (maxPipelineDepth <= 0) {
+            throw new IllegalArgumentException(
+                    "maxPipelineDepth must be a positive integer: " + maxPipelineDepth);
+        }
+        this.maxPipelineDepth = maxPipelineDepth;
     }
 
     @Override
     public HttpMessage decode(ChannelHandlerContext ctx, HttpMessage msg)
             throws Exception {
+        if (maxPipelineDepth <= acceptEncodingQueue.size()) {
+            throw new IllegalStateException("maxPipelineDepth exceeded: " + maxPipelineDepth);
+        }
         String acceptedEncoding = msg.getHeader(HttpHeaders.Names.ACCEPT_ENCODING);
         if (acceptedEncoding == null) {
             acceptedEncoding = HttpHeaders.Values.IDENTITY;
