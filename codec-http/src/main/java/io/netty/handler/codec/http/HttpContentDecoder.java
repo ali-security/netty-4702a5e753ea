@@ -18,8 +18,12 @@ package io.netty.handler.codec.http;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelHandlerUtil;
+import io.netty.channel.ChannelInboundByteHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedByteChannel;
 import io.netty.handler.codec.MessageToMessageDecoder;
+
+import java.util.List;
 
 /**
  * Decodes the content of the received {@link HttpRequest} and {@link HttpChunk}.
@@ -73,6 +77,12 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<Object,
             boolean hasContent =
                     m.getTransferEncoding().isMultiple() || m.getContent().readable();
             if (hasContent && (decoder = newContentDecoder(contentEncoding)) != null) {
+                if (m.getTransferEncoding().isMultiple()) {
+                    // Forward the decoded content as soon as it is produced rather than
+                    // accumulating the whole (possibly huge) decoded output of a chunk.
+                    addForwarder(decoder, new ChunkForwarder(ctx, decoder));
+                }
+
                 // Decode the content and remove or replace the existing headers
                 // so that the message looks like a decoded message.
                 m.setHeader(
@@ -162,31 +172,78 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<Object,
     }
 
     private void cleanup() {
+        EmbeddedByteChannel decoder = this.decoder;
         if (decoder != null) {
             // Clean-up the previous decoder if not cleaned up correctly.
-            finishDecode(Unpooled.buffer());
+            // Reset the field first so that nothing produced on closure is forwarded.
+            this.decoder = null;
+            if (decoder.finish()) {
+                fetchDecoderOutput(decoder, Unpooled.buffer());
+            }
         }
     }
 
     private void decode(ByteBuf in, ByteBuf out) {
+        // Keep a local reference as the decoder might be cleaned up while
+        // the decoded content is forwarded.
+        EmbeddedByteChannel decoder = this.decoder;
         decoder.writeInbound(in);
-        fetchDecoderOutput(out);
+        fetchDecoderOutput(decoder, out);
     }
 
     private void finishDecode(ByteBuf out) {
+        EmbeddedByteChannel decoder = this.decoder;
         if (decoder.finish()) {
-            fetchDecoderOutput(out);
+            fetchDecoderOutput(decoder, out);
         }
-        decoder = null;
+        this.decoder = null;
     }
 
-    private void fetchDecoderOutput(ByteBuf out) {
+    private static void fetchDecoderOutput(EmbeddedByteChannel decoder, ByteBuf out) {
         for (;;) {
             ByteBuf buf = (ByteBuf) decoder.readInbound();
             if (buf == null) {
                 break;
             }
             out.writeBytes(buf);
+        }
+    }
+
+    private static void addForwarder(EmbeddedByteChannel decoder, ChunkForwarder forwarder) {
+        // The last two handlers of an embedded channel are the ones which collect its inbound
+        // messages and bytes, so place the forwarder right in front of them.
+        List<String> names = decoder.pipeline().names();
+        decoder.pipeline().addBefore(names.get(names.size() - 2), "forwarder", forwarder);
+    }
+
+    /**
+     * Forwards the content decoded by the content decoder as {@link HttpChunk}s as soon as it
+     * is produced, so that the decoded content of a chunk is never accumulated as a whole.
+     */
+    private final class ChunkForwarder extends ChannelInboundByteHandlerAdapter {
+
+        private final ChannelHandlerContext ctx;
+        private final EmbeddedByteChannel channel;
+
+        ChunkForwarder(ChannelHandlerContext ctx, EmbeddedByteChannel channel) {
+            this.ctx = ctx;
+            this.channel = channel;
+        }
+
+        @Override
+        public void inboundBufferUpdated(ChannelHandlerContext embedderCtx, ByteBuf in) throws Exception {
+            if (!in.readable()) {
+                return;
+            }
+            if (decoder != channel) {
+                // The content decoder has been cleaned up already; discard what is left.
+                in.skipBytes(in.readableBytes());
+                return;
+            }
+            ByteBuf content = in.readBytes(in.readableBytes());
+            if (ChannelHandlerUtil.unfoldAndAdd(ctx, new DefaultHttpChunk(content), true)) {
+                ctx.fireInboundBufferUpdated();
+            }
         }
     }
 }

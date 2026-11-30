@@ -19,13 +19,19 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.UnsafeByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.internal.SystemPropertyUtil;
 import io.netty.util.internal.jzlib.JZlib;
 import io.netty.util.internal.jzlib.ZStream;
 
 public class JZlibDecoder extends ZlibDecoder {
 
+    private static final int MIN_OUTPUT_BUFFER_SIZE = 512;
+    private static final int DEFAULT_MAX_FORWARD_BYTES = SystemPropertyUtil.getInt(
+            "io.netty.compression.defaultMaxForwardBytes", 64 * 1024);
+
     private final ZStream z = new ZStream();
     private byte[] dictionary;
+    private boolean decoding;
     private volatile boolean finished;
 
     /**
@@ -133,6 +139,13 @@ public class JZlibDecoder extends ZlibDecoder {
             ChannelHandlerContext ctx,
             ByteBuf in, ByteBuf out) throws Exception {
 
+        if (decoding) {
+            // Re-entered while the decompressed data was forwarded to the next handler
+            // (e.g. the channel was closed by a handler further down the pipeline).
+            // The outer invocation is still consuming the input.
+            return;
+        }
+
         if (finished) {
             // Skip data received after finished.
             in.skipBytes(in.readableBytes());
@@ -143,6 +156,7 @@ public class JZlibDecoder extends ZlibDecoder {
             return;
         }
 
+        decoding = true;
         ByteBuf decompressed = null;
         try {
             // Configure input.
@@ -162,8 +176,9 @@ public class JZlibDecoder extends ZlibDecoder {
 
             // Configure output.
             // Decompress into an internal buffer so that its size can be bounded by maxAllocation.
-            int maxOutputLength = inputLength << 1;
+            int maxOutputLength = Math.max(inputLength << 1, MIN_OUTPUT_BUFFER_SIZE);
             decompressed = prepareDecompressBuffer(ctx, null, maxOutputLength);
+            boolean forwarded = false;
 
             try {
                 loop: for (;;) {
@@ -178,6 +193,21 @@ public class JZlibDecoder extends ZlibDecoder {
                     int outputLength = z.next_out_index - oldNextOutIndex;
                     if (outputLength > 0) {
                         decompressed.writerIndex(decompressed.writerIndex() + outputLength);
+                        if (maxAllocation == 0 && decompressed.readableBytes() >= DEFAULT_MAX_FORWARD_BYTES) {
+                            // If we don't limit the maximum allocations we should just
+                            // forward the decompressed data directly instead of accumulating
+                            // the whole (possibly huge) output of the input.
+                            out.writeBytes(decompressed);
+                            decompressed.clear();
+                            forwarded = true;
+                            ctx.fireInboundBufferUpdated();
+                            if (((UnsafeByteBuf) out).isFreed()) {
+                                // The pipeline was torn down while forwarding (e.g. the channel
+                                // was closed), so there is nothing to decode for anymore.
+                                finished = true;
+                                break loop;
+                            }
+                        }
                     }
 
                     switch (resultCode) {
@@ -212,9 +242,14 @@ public class JZlibDecoder extends ZlibDecoder {
                 }
                 if (decompressed.readable()) {
                     out.writeBytes(decompressed);
+                    if (forwarded) {
+                        // Some of the output was forwarded already, so forward the rest as well.
+                        ctx.fireInboundBufferUpdated();
+                    }
                 }
             }
         } finally {
+            decoding = false;
             if (decompressed != null) {
                 ((UnsafeByteBuf) decompressed).free();
             }
