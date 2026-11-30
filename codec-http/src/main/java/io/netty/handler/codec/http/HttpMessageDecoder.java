@@ -561,10 +561,36 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
 
         State nextState;
 
+        List<String> contentLengthHeaders = message.getHeaders(HttpHeaders.Names.CONTENT_LENGTH);
+        if (!contentLengthHeaders.isEmpty()) {
+            // Guard against multiple Content-Length headers as stated in
+            // https://tools.ietf.org/html/rfc7230#section-3.3.2:
+            //
+            // If a message is received that has multiple Content-Length header
+            //   fields with field-values consisting of the same decimal value, or a
+            //   single Content-Length header field with a field value containing a
+            //   list of identical decimal values (e.g., "Content-Length: 42, 42"),
+            //   indicating that duplicate Content-Length header fields have been
+            //   generated or combined by an upstream message processor, then the
+            //   recipient MUST either reject the message as invalid or replace the
+            //   duplicated field-values with a single valid Content-Length field
+            //   containing that decimal value prior to determining the message body
+            //   length or forwarding the message.
+            if (contentLengthHeaders.size() > 1 && HttpVersion.HTTP_1_1.equals(message.getProtocolVersion())) {
+                throw new IllegalArgumentException("Multiple Content-Length headers found");
+            }
+            // Reject a value that is not a single decimal number (e.g. "Content-Length: 42, 42") instead of
+            // silently ignoring it. NumberFormatException is an IllegalArgumentException.
+            Long.parseLong(contentLengthHeaders.get(0));
+        }
+
         if (isContentAlwaysEmpty(message)) {
             message.setTransferEncoding(HttpTransferEncoding.SINGLE);
             nextState = State.SKIP_CONTROL_CHARS;
         } else if (HttpCodecUtil.isTransferEncodingChunked(message)) {
+            if (!contentLengthHeaders.isEmpty() && HttpVersion.HTTP_1_1.equals(message.getProtocolVersion())) {
+                handleTransferEncodingChunkedWithContentLength(message);
+            }
             message.setTransferEncoding(HttpTransferEncoding.CHUNKED);
             nextState = State.READ_CHUNK_SIZE;
         } else if (HttpHeaders.getContentLength(message, -1) >= 0) {
@@ -573,6 +599,31 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
             nextState = State.READ_VARIABLE_LENGTH_CONTENT;
         }
         return nextState;
+    }
+
+    /**
+     * Invoked when a message with both a "Transfer-Encoding: chunked" and a "Content-Length" header field is detected.
+     * The default behavior is to <i>remove</i> the Content-Length field, but this method could be overridden
+     * to change the behavior (to, e.g., throw an exception and produce an invalid message).
+     * <p>
+     * See: https://tools.ietf.org/html/rfc7230#section-3.3.3
+     * <pre>
+     *     If a message is received with both a Transfer-Encoding and a
+     *     Content-Length header field, the Transfer-Encoding overrides the
+     *     Content-Length.  Such a message might indicate an attempt to
+     *     perform request smuggling (Section 9.5) or response splitting
+     *     (Section 9.4) and ought to be handled as an error.  A sender MUST
+     *     remove the received Content-Length field prior to forwarding such
+     *     a message downstream.
+     * </pre>
+     * Also see:
+     * https://github.com/apache/tomcat/blob/b693d7c1981fa7f51e58bc8c8e72e3fe80b7b773/
+     * java/org/apache/coyote/http11/Http11Processor.java#L747-L755
+     * https://github.com/nginx/nginx/blob/0ad4393e30c119d250415cb769e3d8bc8dce5186/
+     * src/http/ngx_http_request.c#L1946-L1953
+     */
+    protected void handleTransferEncodingChunkedWithContentLength(HttpMessage message) {
+        message.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
     }
 
     private HttpChunkTrailer readTrailingHeaders(ByteBuf buffer) {
