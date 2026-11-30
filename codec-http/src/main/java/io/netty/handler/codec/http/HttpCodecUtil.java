@@ -45,11 +45,14 @@ final class HttpCodecUtil {
 
             //Check for prohibited characters.
             switch (character) {
+            // GHSA-wx5j-54mm-rqqq: explicitly reject the C0 separator control characters
+            // 0x1c-0x1f (FS/GS/RS/US) so they cannot be smuggled into header names.
+            case 0x1c: case 0x1d: case 0x1e: case 0x1f:
             case '\t': case '\n': case 0x0b: case '\f': case '\r':
             case ' ':  case ',':  case ':':  case ';':  case '=':
                 throw new IllegalArgumentException(
                         "Header name cannot contain the following prohibited characters: " +
-                        "=,;: \\t\\r\\n\\v\\f: " + headerName);
+                        "=,;: \\t\\r\\n\\v\\f\\x1c\\x1d\\x1e\\x1f: " + headerName);
             }
         }
     }

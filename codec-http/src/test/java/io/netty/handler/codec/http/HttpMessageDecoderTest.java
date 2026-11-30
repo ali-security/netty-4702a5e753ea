@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.http;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedByteChannel;
 import io.netty.handler.codec.DecoderResult;
@@ -83,6 +84,16 @@ public class HttpMessageDecoderTest {
                 "Content-Length: 0\r\n\r\n" +
                 "b";
         testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testRequestLineRejectsFileSeparatorControlCharacters() {
+        // 0x1c-0x1f count as whitespace for Character.isWhitespace but are not valid separators.
+        for (char c = 0x1c; c <= 0x1f; c ++) {
+            Throwable cause = testInvalidHeaders0(
+                    "GET" + c + "/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            Assert.assertTrue(cause.getMessage(), cause.getMessage().startsWith("Invalid separator"));
+        }
     }
 
     @Test
@@ -313,16 +324,223 @@ public class HttpMessageDecoderTest {
         HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("+1"), true, false);
     }
 
+    // ---------------------------------------------------------------------
+    // GHSA-wx5j-54mm-rqqq: header names must be bracketed by OWS only.
+    // The decoder used to silently strip every Character.isWhitespace char,
+    // which let an attacker smuggle control characters around a header name.
+    // The strict OWS check now rejects 0x0c (FF) and 0x1c-0x1f (FS/GS/RS/US)
+    // both before the name and between the name and the colon.
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void testRequestHeaderNameStartsWithControlChar1c() {
+        testRequestHeaderNameStartsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testRequestHeaderNameStartsWithControlChar1d() {
+        testRequestHeaderNameStartsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testRequestHeaderNameStartsWithControlChar1e() {
+        testRequestHeaderNameStartsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testRequestHeaderNameStartsWithControlChar1f() {
+        testRequestHeaderNameStartsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testRequestHeaderNameStartsWithControlChar0c() {
+        testRequestHeaderNameStartsWithControlChar(0x0c);
+    }
+
+    private static void testRequestHeaderNameStartsWithControlChar(int controlChar) {
+        ByteBuf requestBuffer = Unpooled.buffer();
+        requestBuffer.writeBytes(Unpooled.copiedBuffer("GET /some/path HTTP/1.1\r\n" +
+                "Host: netty.io\r\n", CharsetUtil.US_ASCII));
+        requestBuffer.writeByte(controlChar);
+        requestBuffer.writeBytes(Unpooled.copiedBuffer("Transfer-Encoding: chunked\r\n\r\n", CharsetUtil.US_ASCII));
+        testInvalidRequestHeaders0(requestBuffer);
+    }
+
+    @Test
+    public void testRequestHeaderNameEndsWithControlChar1c() {
+        testRequestHeaderNameEndsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testRequestHeaderNameEndsWithControlChar1d() {
+        testRequestHeaderNameEndsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testRequestHeaderNameEndsWithControlChar1e() {
+        testRequestHeaderNameEndsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testRequestHeaderNameEndsWithControlChar1f() {
+        testRequestHeaderNameEndsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testRequestHeaderNameEndsWithControlChar0c() {
+        testRequestHeaderNameEndsWithControlChar(0x0c);
+    }
+
+    private static void testRequestHeaderNameEndsWithControlChar(int controlChar) {
+        ByteBuf requestBuffer = Unpooled.buffer();
+        requestBuffer.writeBytes(Unpooled.copiedBuffer("GET /some/path HTTP/1.1\r\n" +
+                "Host: netty.io\r\n", CharsetUtil.US_ASCII));
+        requestBuffer.writeBytes(Unpooled.copiedBuffer("Transfer-Encoding", CharsetUtil.US_ASCII));
+        requestBuffer.writeByte(controlChar);
+        requestBuffer.writeBytes(Unpooled.copiedBuffer(": chunked\r\n\r\n", CharsetUtil.US_ASCII));
+        testInvalidRequestHeaders0(requestBuffer);
+    }
+
+    @Test
+    public void testRequestHeaderValueStartsWithControlChar() {
+        for (int controlChar : new int[] { 0x0c, 0x1c, 0x1d, 0x1e, 0x1f }) {
+            ByteBuf requestBuffer = Unpooled.buffer();
+            requestBuffer.writeBytes(Unpooled.copiedBuffer("GET /some/path HTTP/1.1\r\n" +
+                    "Host: netty.io\r\n", CharsetUtil.US_ASCII));
+            requestBuffer.writeBytes(Unpooled.copiedBuffer("Transfer-Encoding:", CharsetUtil.US_ASCII));
+            requestBuffer.writeByte(controlChar);
+            requestBuffer.writeBytes(Unpooled.copiedBuffer("chunked\r\n\r\n", CharsetUtil.US_ASCII));
+            testInvalidRequestHeaders0(requestBuffer);
+        }
+    }
+
+    @Test
+    public void testRequestHeaderWithOWSAroundNameAndValue() {
+        // SP / HTAB (OWS) around the header name and value must still be accepted.
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Host \t:\t netty.io\r\n" +
+                "Content-Length: 1\r\n\r\n" +
+                "b";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals("netty.io", request.getHeader(HttpHeaders.Names.HOST));
+        Assert.assertEquals("b", request.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testValidateHeaderNameRejectsControlChars() {
+        for (char controlChar : new char[] { 0x1c, 0x1d, 0x1e, 0x1f }) {
+            try {
+                HttpCodecUtil.validateHeaderName("Transfer-Encoding" + controlChar);
+                Assert.fail("Header name containing 0x" + Integer.toHexString(controlChar) + " must be rejected");
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    public void testResponseHeaderNameStartsWithControlChar1c() {
+        testResponseHeaderNameStartsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testResponseHeaderNameStartsWithControlChar1d() {
+        testResponseHeaderNameStartsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testResponseHeaderNameStartsWithControlChar1e() {
+        testResponseHeaderNameStartsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testResponseHeaderNameStartsWithControlChar1f() {
+        testResponseHeaderNameStartsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testResponseHeaderNameStartsWithControlChar0c() {
+        testResponseHeaderNameStartsWithControlChar(0x0c);
+    }
+
+    private static void testResponseHeaderNameStartsWithControlChar(int controlChar) {
+        ByteBuf responseBuffer = Unpooled.buffer();
+        responseBuffer.writeBytes(Unpooled.copiedBuffer("HTTP/1.1 200 OK\r\n" +
+                "Host: netty.io\r\n", CharsetUtil.US_ASCII));
+        responseBuffer.writeByte(controlChar);
+        responseBuffer.writeBytes(Unpooled.copiedBuffer("Transfer-Encoding: chunked\r\n\r\n", CharsetUtil.US_ASCII));
+        testInvalidResponseHeaders0(responseBuffer);
+    }
+
+    @Test
+    public void testResponseHeaderNameEndsWithControlChar1c() {
+        testResponseHeaderNameEndsWithControlChar(0x1c);
+    }
+
+    @Test
+    public void testResponseHeaderNameEndsWithControlChar1d() {
+        testResponseHeaderNameEndsWithControlChar(0x1d);
+    }
+
+    @Test
+    public void testResponseHeaderNameEndsWithControlChar1e() {
+        testResponseHeaderNameEndsWithControlChar(0x1e);
+    }
+
+    @Test
+    public void testResponseHeaderNameEndsWithControlChar1f() {
+        testResponseHeaderNameEndsWithControlChar(0x1f);
+    }
+
+    @Test
+    public void testResponseHeaderNameEndsWithControlChar0c() {
+        testResponseHeaderNameEndsWithControlChar(0x0c);
+    }
+
+    private static void testResponseHeaderNameEndsWithControlChar(int controlChar) {
+        ByteBuf responseBuffer = Unpooled.buffer();
+        responseBuffer.writeBytes(Unpooled.copiedBuffer("HTTP/1.1 200 OK\r\n" +
+                "Host: netty.io\r\n", CharsetUtil.US_ASCII));
+        responseBuffer.writeBytes(Unpooled.copiedBuffer("Transfer-Encoding", CharsetUtil.US_ASCII));
+        responseBuffer.writeByte(controlChar);
+        responseBuffer.writeBytes(Unpooled.copiedBuffer(": chunked\r\n\r\n", CharsetUtil.US_ASCII));
+        testInvalidResponseHeaders0(responseBuffer);
+    }
+
     private static Throwable testInvalidHeaders0(String requestStr) {
         return testInvalidHeaders0(new HttpRequestDecoder(), requestStr);
     }
 
     private static Throwable testInvalidHeaders0(HttpRequestDecoder decoder, String requestStr) {
+        return testInvalidRequestHeaders0(decoder, Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII));
+    }
+
+    private static Throwable testInvalidRequestHeaders0(ByteBuf requestBuffer) {
+        return testInvalidRequestHeaders0(new HttpRequestDecoder(), requestBuffer);
+    }
+
+    private static Throwable testInvalidRequestHeaders0(HttpRequestDecoder decoder, ByteBuf requestBuffer) {
         EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
-        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        Assert.assertTrue(channel.writeInbound(requestBuffer));
         HttpRequest request = (HttpRequest) channel.readInbound();
         Assert.assertNotNull(request);
         DecoderResult dr = request.getDecoderResult();
+        Assert.assertFalse(dr.isSuccess());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertFalse(channel.finish());
+        return dr.cause();
+    }
+
+    private static Throwable testInvalidResponseHeaders0(ByteBuf responseBuffer) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(responseBuffer));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertNotNull(response);
+        DecoderResult dr = response.getDecoderResult();
         Assert.assertFalse(dr.isSuccess());
         Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
         Assert.assertFalse(channel.finish());
