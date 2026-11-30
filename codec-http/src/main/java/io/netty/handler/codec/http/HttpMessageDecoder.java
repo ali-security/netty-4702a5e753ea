@@ -22,6 +22,7 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.ReplayingDecoder;
 import io.netty.handler.codec.TooLongFrameException;
+import io.netty.util.internal.SystemPropertyUtil;
 
 import java.util.List;
 
@@ -88,6 +89,23 @@ import java.util.List;
  * {@link ChannelPipeline}.  However, please note that your server might not
  * be as memory efficient as without the aggregator.
  *
+ * <h3>Strict line parsing</h3>
+ *
+ * The RFC 9112 specification for the HTTP protocol says that the initial start-line, and the following header
+ * field-lines, must be separated by a Carriage Return (CR) and Line Feed (LF) octet pair, but also offers that
+ * implementations "MAY" accept just a Line Feed octet as a separator. Parsing leniencies can increase
+ * compatibility with a wider range of implementations, but can also cause security vulnerabilities, when
+ * multiple systems disagree on the meaning of leniently parsed messages.
+ * <p>
+ * By default this decoder enforces that start-, header field- and trailer field-lines are terminated by a CR LF
+ * octet pair, and produces messages with failed {@link DecoderResult}s otherwise. Setting the
+ * {@code io.netty.handler.codec.http.defaultStrictLineParsing} system property to {@code false} makes the
+ * decoder accept lone LF octets as line separators for those lines again. Chunk-size lines and the delimiter
+ * that follows each chunk's data must always be terminated by a CR LF octet pair.
+ * <p>
+ * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-message-format">RFC 9112 Section 2.1</a> and
+ * <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-chunked-transfer-coding">RFC 9112 Section 7.1</a>.
+ *
  * <h3>Extensibility</h3>
  *
  * Please note that this decoder is designed to be extended to implement
@@ -100,10 +118,26 @@ import java.util.List;
  */
 public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMessageDecoder.State> {
 
+    private static final String PROP_DEFAULT_STRICT_LINE_PARSING =
+            "io.netty.handler.codec.http.defaultStrictLineParsing";
+
+    private static final String INVALID_LINE_SEPARATOR =
+            "HTTP start- and header field-lines must be terminated by a CR LF octet pair";
+
+    private static final String INVALID_CHUNK_EXTENSION =
+            "HTTP chunk header lines must be terminated by a CR LF octet pair";
+
+    private static final String INVALID_CHUNK_TERMINATION =
+            "Chunk data sections must be terminated by a CR LF octet pair";
+
     private final int maxInitialLineLength;
     private final int maxHeaderSize;
     private final int maxChunkSize;
     private final boolean allowDuplicateContentLengths;
+    // Whether start-, header field- and trailer field-lines must be terminated by CR LF (RFC 9112 Section 2.1).
+    // Chunk-size lines and chunk delimiters are always parsed strictly.
+    private final boolean strictLineParsing =
+            SystemPropertyUtil.getBoolean(PROP_DEFAULT_STRICT_LINE_PARSING, true);
     private HttpMessage message;
     private ByteBuf content;
     private long chunkSize;
@@ -201,7 +235,8 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
         }
         case READ_INITIAL: try {
             String[] initialLine = splitInitialLine(
-                    readLine(buffer, maxInitialLineLength, skippedControlChars));
+                    readLine(buffer, maxInitialLineLength, skippedControlChars,
+                            strictLineParsing ? INVALID_LINE_SEPARATOR : null));
             if (initialLine.length < 3) {
                 // Invalid initial line - ignore.
                 skippedControlChars = 0;
@@ -339,7 +374,9 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
          * read chunk, read and ignore the CRLF and repeat until 0
          */
         case READ_CHUNK_SIZE: try {
-            String line = readLine(buffer, maxInitialLineLength);
+            // Chunk-size lines must always be terminated by CR LF, otherwise a lone LF inside a chunk
+            // extension could be interpreted differently by an intermediary (request smuggling).
+            String line = readLine(buffer, maxInitialLineLength, 0, INVALID_CHUNK_EXTENSION);
             int chunkSize = getChunkSize(line);
             this.chunkSize = chunkSize;
             if (chunkSize == 0) {
@@ -400,20 +437,14 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
             }
         }
         case READ_CHUNK_DELIMITER: {
-            for (;;) {
-                byte next = buffer.readByte();
-                if (next == HttpConstants.CR) {
-                    if (buffer.readByte() == HttpConstants.LF) {
-                        checkpoint(State.READ_CHUNK_SIZE);
-                        return null;
-                    }
-                } else if (next == HttpConstants.LF) {
-                    checkpoint(State.READ_CHUNK_SIZE);
-                    return null;
-                } else {
-                    checkpoint();
-                }
+            // The chunk data must be followed by exactly one CR LF octet pair. Skipping over any other octets
+            // (or accepting a lone LF) would let an intermediary and this decoder disagree on where the next
+            // chunk starts (request smuggling).
+            if (buffer.readByte() == HttpConstants.CR && buffer.readByte() == HttpConstants.LF) {
+                checkpoint(State.READ_CHUNK_SIZE);
+                return null;
             }
+            return invalidChunk(new IllegalArgumentException(INVALID_CHUNK_TERMINATION));
         }
         case READ_CHUNK_FOOTER: try {
             HttpChunkTrailer trailer = readTrailingHeaders(buffer);
@@ -702,8 +733,14 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
                 if (nextByte == HttpConstants.LF) {
                     break loop;
                 }
+                if (strictLineParsing) {
+                    throw new IllegalArgumentException(INVALID_LINE_SEPARATOR);
+                }
                 break;
             case HttpConstants.LF:
+                if (strictLineParsing) {
+                    throw new IllegalArgumentException(INVALID_LINE_SEPARATOR);
+                }
                 break loop;
             }
 
@@ -742,18 +779,20 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
         return Integer.parseInt(hex, 16);
     }
 
-    private static String readLine(ByteBuf buffer, int maxLineLength) {
-        return readLine(buffer, maxLineLength, 0);
-    }
-
     /**
      * Reads a single CRLF/LF-terminated line from {@code buffer}, enforcing that the total number
      * of consumed bytes (including the {@code initialLength} already accounted for by the caller)
      * does not exceed {@code maxLineLength}. The {@code initialLength} hook is used by the initial
      * line decoder so that any leading control characters skipped by
      * {@link #skipControlCharacters(ByteBuf)} share the same budget as the initial line itself.
+     * <p>
+     * When {@code invalidLineSeparatorMessage} is not {@code null}, the line must be terminated by a
+     * CR LF octet pair: a lone LF, or a CR that is not followed by LF, is rejected with an
+     * {@link IllegalArgumentException} carrying that message. When it is {@code null}, a lone LF is
+     * accepted as the line terminator.
      */
-    private static String readLine(ByteBuf buffer, int maxLineLength, int initialLength) {
+    private static String readLine(
+            ByteBuf buffer, int maxLineLength, int initialLength, String invalidLineSeparatorMessage) {
         StringBuilder sb = new StringBuilder(64);
         int lineLength = initialLength;
         while (true) {
@@ -763,7 +802,13 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
                 if (nextByte == HttpConstants.LF) {
                     return sb.toString();
                 }
+                if (invalidLineSeparatorMessage != null) {
+                    throw new IllegalArgumentException(invalidLineSeparatorMessage);
+                }
             } else if (nextByte == HttpConstants.LF) {
+                if (invalidLineSeparatorMessage != null) {
+                    throw new IllegalArgumentException(invalidLineSeparatorMessage);
+                }
                 return sb.toString();
             } else {
                 if (lineLength >= maxLineLength) {

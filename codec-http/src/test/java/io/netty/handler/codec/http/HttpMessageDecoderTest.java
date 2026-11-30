@@ -532,7 +532,7 @@ public class HttpMessageDecoderTest {
     public void testWhitespace() {
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
                 "Transfer-Encoding : chunked\r\n" +
-                "Host: netty.io\n\r\n";
+                "Host: netty.io\r\n\r\n";
         testInvalidHeaders0(requestStr);
     }
 
@@ -540,7 +540,7 @@ public class HttpMessageDecoderTest {
     public void testWhitespaceTab() {
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
                 "Transfer-Encoding\t: chunked\r\n" +
-                "Host: netty.io\n\r\n";
+                "Host: netty.io\r\n\r\n";
         testInvalidHeaders0(requestStr);
     }
 
@@ -561,7 +561,7 @@ public class HttpMessageDecoderTest {
         EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
         String responseStr = "HTTP/1.1 200 OK\r\n" +
                 "Transfer-Encoding : chunked\r\n" +
-                "Host: netty.io\n\r\n" +
+                "Host: netty.io\r\n\r\n" +
                 "0\r\n\r\n";
 
         Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
@@ -608,5 +608,444 @@ public class HttpMessageDecoderTest {
         Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
         Assert.assertFalse(channel.finish());
         return dr.cause();
+    }
+
+    // ---------------------------------------------------------------------
+    // CVE-2025-58056: chunk-size lines and chunk delimiters must be terminated
+    // by CR LF, and (unless strict line parsing is turned off) so must the
+    // start-, header field- and trailer field-lines.
+    // See https://w4ke.info/2025/06/18/funky-chunks.html
+    // ---------------------------------------------------------------------
+
+    private static final String STRICT_LINE_PARSING_PROPERTY =
+            "io.netty.handler.codec.http.defaultStrictLineParsing";
+    private static final String INVALID_LINE_SEPARATOR =
+            "HTTP start- and header field-lines must be terminated by a CR LF octet pair";
+    private static final String INVALID_CHUNK_EXTENSION =
+            "HTTP chunk header lines must be terminated by a CR LF octet pair";
+    private static final String INVALID_CHUNK_TERMINATION =
+            "Chunk data sections must be terminated by a CR LF octet pair";
+
+    private static final String CHUNKED_REQUEST_HEAD = "GET /one HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            "Transfer-Encoding: chunked\r\n\r\n";
+    private static final String CHUNKED_RESPONSE_HEAD = "HTTP/1.1 200 OK\r\n" +
+            "Transfer-Encoding: chunked\r\n\r\n";
+
+    private static final int CONTENT_LENGTH = 8;
+    private static final String CONTENT_CRLF_DELIMITERS = createContent("\r\n", "\r\n");
+    private static final String CONTENT_LF_DELIMITERS = createContent("\n", "\n");
+    private static final String CONTENT_MIXED_DELIMITERS = createContent("\r\n", "\n");
+
+    private static String createContent(String lineDelimiter, String lineDelimiter2) {
+        return "GET /some/path?foo=bar&wibble=eek HTTP/1.1" + "\r\n" +
+                "Upgrade: WebSocket" + lineDelimiter2 +
+                "Connection: Upgrade" + lineDelimiter +
+                "Host: localhost" + lineDelimiter2 +
+                "Origin: http://localhost:8080" + lineDelimiter +
+                "Sec-WebSocket-Key1: 10  28 8V7 8 48     0" + lineDelimiter2 +
+                "Sec-WebSocket-Key2: 8 Xt754O3Q3QW 0   _60" + lineDelimiter +
+                "Content-Length: " + CONTENT_LENGTH + lineDelimiter2 +
+                "\r\n" +
+                "12345678";
+    }
+
+    @Test
+    public void testDecodeWholeRequestAtOnceCRLFDelimiters() {
+        testDecodeWholeRequestAtOnce(CONTENT_CRLF_DELIMITERS, true, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestAtOnceLFDelimiters() {
+        testDecodeWholeRequestAtOnce(CONTENT_LF_DELIMITERS, false, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestAtOnceMixedDelimiters() {
+        testDecodeWholeRequestAtOnce(CONTENT_MIXED_DELIMITERS, false, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestAtOnceFailsWithLFDelimiters() {
+        testDecodeWholeRequestAtOnce(CONTENT_LF_DELIMITERS, true, true);
+    }
+
+    @Test
+    public void testDecodeWholeRequestAtOnceFailsWithMixedDelimiters() {
+        testDecodeWholeRequestAtOnce(CONTENT_MIXED_DELIMITERS, true, true);
+    }
+
+    private static void testDecodeWholeRequestAtOnce(
+            String content, boolean strictLineParsing, boolean expectFailure) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRequestDecoder(strictLineParsing));
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(content, CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        Assert.assertNotNull(req);
+        if (expectFailure) {
+            assertLineSeparatorFailure(req.getDecoderResult());
+        } else {
+            Assert.assertTrue(req.getDecoderResult().isSuccess());
+            checkHeaders(req);
+            Assert.assertEquals("12345678", req.getContent().toString(CharsetUtil.US_ASCII));
+        }
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testDecodeWholeRequestInMultipleStepsCRLFDelimiters() {
+        testDecodeWholeRequestInMultipleSteps(CONTENT_CRLF_DELIMITERS, true, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestInMultipleStepsLFDelimiters() {
+        testDecodeWholeRequestInMultipleSteps(CONTENT_LF_DELIMITERS, false, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestInMultipleStepsMixedDelimiters() {
+        testDecodeWholeRequestInMultipleSteps(CONTENT_MIXED_DELIMITERS, false, false);
+    }
+
+    @Test
+    public void testDecodeWholeRequestInMultipleStepsFailsWithLFDelimiters() {
+        testDecodeWholeRequestInMultipleSteps(CONTENT_LF_DELIMITERS, true, true);
+    }
+
+    @Test
+    public void testDecodeWholeRequestInMultipleStepsFailsWithMixedDelimiters() {
+        testDecodeWholeRequestInMultipleSteps(CONTENT_MIXED_DELIMITERS, true, true);
+    }
+
+    private static void testDecodeWholeRequestInMultipleSteps(
+            String content, boolean strictLineParsing, boolean expectFailure) {
+        for (int i = 1; i < content.length(); i++) {
+            testDecodeWholeRequestInMultipleSteps(content, i, strictLineParsing, expectFailure);
+        }
+    }
+
+    private static void testDecodeWholeRequestInMultipleSteps(
+            String content, int fragmentSize, boolean strictLineParsing, boolean expectFailure) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRequestDecoder(strictLineParsing));
+        int headerLength = content.length() - CONTENT_LENGTH;
+
+        // split up the header
+        for (int a = 0; a < headerLength;) {
+            int amount = fragmentSize;
+            if (a + amount > headerLength) {
+                amount = headerLength - a;
+            }
+            channel.writeInbound(Unpooled.copiedBuffer(content.substring(a, a + amount), CharsetUtil.US_ASCII));
+            a += amount;
+        }
+        channel.writeInbound(Unpooled.copiedBuffer(content.substring(headerLength), CharsetUtil.US_ASCII));
+
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        Assert.assertNotNull(req);
+        if (expectFailure) {
+            assertLineSeparatorFailure(req.getDecoderResult());
+        } else {
+            Assert.assertTrue(req.getDecoderResult().isSuccess());
+            checkHeaders(req);
+            Assert.assertEquals("12345678", req.getContent().toString(CharsetUtil.US_ASCII));
+        }
+        // No more messages will be produced.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    private static void checkHeaders(HttpMessage message) {
+        Assert.assertEquals(7, message.getHeaderNames().size());
+        Assert.assertEquals("WebSocket", message.getHeader("Upgrade"));
+        Assert.assertEquals("Upgrade", message.getHeader("Connection"));
+        Assert.assertEquals("localhost", message.getHeader("Host"));
+        Assert.assertEquals("http://localhost:8080", message.getHeader("Origin"));
+        Assert.assertEquals("10  28 8V7 8 48     0", message.getHeader("Sec-WebSocket-Key1"));
+        Assert.assertEquals("8 Xt754O3Q3QW 0   _60", message.getHeader("Sec-WebSocket-Key2"));
+        Assert.assertEquals(String.valueOf(CONTENT_LENGTH), message.getHeader("Content-Length"));
+    }
+
+    @Test
+    public void mustRejectImproperlyTerminatedChunkExtensionsRequest() {
+        // Chunk size followed by illegal single newline (not preceded by carriage return). A front-end that treats
+        // the LF as part of the chunk extension sees "xx\r\n45\r\n0\r\n\r\nGET /two ..." as a 0x45 byte chunk.
+        assertChunkHeaderRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "2;\n" +
+                "xx\r\n" +
+                "45\r\n" +
+                "0\r\n\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectImproperlyTerminatedChunkExtensionsResponse() {
+        assertChunkHeaderRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "2;\n" +
+                "xx\r\n" +
+                "1D\r\n" +
+                "0\r\n\r\n" +
+                "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectImproperlyTerminatedChunkExtensionsWithoutStrictLineParsing() {
+        // Turning strict line parsing off only relaxes the start- and header field-lines, never the chunk lines.
+        assertChunkHeaderRejected(newRequestDecoder(false), CHUNKED_REQUEST_HEAD +
+                "2;\n" +
+                "xx\r\n" +
+                "45\r\n" +
+                "0\r\n\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkSizeTerminatedByLoneLineFeed() {
+        assertChunkHeaderRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "2\n" +
+                "xx\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectChunkSizeLineWithBareCarriageReturn() {
+        assertChunkHeaderRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "2;\rx\r\n" +
+                "xx\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectImproperlyTerminatedChunkBodiesRequest() {
+        // Chunk body contains extra (XX) bytes, and no CRLF terminator.
+        assertChunkDelimiterRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "5\r\n" +
+                "AAAAAXX" +
+                "45\r\n" +
+                "0\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n", "AAAAA");
+    }
+
+    @Test
+    public void mustRejectImproperlyTerminatedChunkBodiesResponse() {
+        // Chunk body contains extra (XX) bytes, and no CRLF terminator.
+        assertChunkDelimiterRejected(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
+                "5\r\n" +
+                "AAAAXX" +
+                "1D\r\n" +
+                "0\r\n" +
+                "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n", "AAAAX");
+    }
+
+    @Test
+    public void mustRejectChunkBodiesTerminatedByLoneLineFeed() {
+        assertChunkDelimiterRejected(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "5\r\n" +
+                "AAAAA\n" +
+                "0\r\n\r\n", "AAAAA");
+    }
+
+    @Test
+    public void testChunkDelimiterSplitAcrossBuffers() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(CHUNKED_REQUEST_HEAD +
+                "1\r\n" +
+                "a", CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.getDecoderResult().isSuccess());
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        for (String part : new String[] { "\r", "\n", "0\r", "\n\r" }) {
+            channel.writeInbound(Unpooled.copiedBuffer(part, CharsetUtil.US_ASCII));
+            Assert.assertNull(channel.readInbound());
+        }
+        channel.writeInbound(Unpooled.copiedBuffer("\n", CharsetUtil.US_ASCII));
+        chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.getDecoderResult().isSuccess());
+        Assert.assertTrue(chunk.isLast());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedInInitialLineRequest() {
+        assertLineSeparatorRejected(new HttpRequestDecoder(), "GET /some/path HTTP/1.1\n" +
+                "Host: localhost\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectBareCarriageReturnInInitialLineRequest() {
+        assertLineSeparatorRejected(new HttpRequestDecoder(), "GET /some/path\rX HTTP/1.1\r\n" +
+                "Host: localhost\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedInInitialLineResponse() {
+        assertLineSeparatorRejected(new HttpResponseDecoder(), "HTTP/1.1 200 OK\n" +
+                "Content-Length: 0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedInHeadersRequest() {
+        // A front-end that does not treat the lone LF as a line terminator sees a single "X-Foo" header and
+        // no Transfer-Encoding, so the chunked body below would otherwise be smuggled as a second request.
+        assertLineSeparatorRejected(new HttpRequestDecoder(), "POST / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "X-Foo: bar\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: localhost\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectBareCarriageReturnInHeadersRequest() {
+        assertLineSeparatorRejected(new HttpRequestDecoder(), "POST / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunk\red\r\n\r\n" +
+                "0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedInHeadersResponse() {
+        assertLineSeparatorRejected(new HttpResponseDecoder(), "HTTP/1.1 200 OK\r\n" +
+                "X-Foo: bar\n" +
+                "Content-Length: 0\r\n\r\n");
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedTerminatingHeadersRequest() {
+        assertLineSeparatorRejected(new HttpRequestDecoder(), "GET /some/path HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "\n");
+    }
+
+    @Test
+    public void mustRejectLoneLineFeedInTrailersRequest() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(CHUNKED_REQUEST_HEAD +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n" +
+                "X-Trailer: foo\n" +
+                "\r\n", CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.getDecoderResult().isSuccess());
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        chunk = (HttpChunk) channel.readInbound();
+        assertLineSeparatorFailure(chunk.getDecoderResult());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testLoneLineFeedAcceptedWithoutStrictLineParsing() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRequestDecoder(false));
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer("GET /some/path HTTP/1.1\n" +
+                "Host: localhost\n" +
+                "Transfer-Encoding: chunked\n\n" +
+                "1\r\n" +
+                "a\r\n" +
+                "0\r\n" +
+                "X-Trailer: foo\n" +
+                "\n", CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals("/some/path", request.getUri());
+        Assert.assertEquals("localhost", request.getHeader(HttpHeaders.Names.HOST));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.getDecoderResult().isSuccess());
+        Assert.assertEquals("a", chunk.getContent().toString(CharsetUtil.US_ASCII));
+        HttpChunkTrailer trailer = (HttpChunkTrailer) channel.readInbound();
+        Assert.assertTrue(trailer.getDecoderResult().isSuccess());
+        Assert.assertEquals("foo", trailer.getHeader("X-Trailer"));
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    private static HttpRequestDecoder newRequestDecoder(boolean strictLineParsing) {
+        String old = System.setProperty(STRICT_LINE_PARSING_PROPERTY, String.valueOf(strictLineParsing));
+        try {
+            return new HttpRequestDecoder();
+        } finally {
+            if (old == null) {
+                System.clearProperty(STRICT_LINE_PARSING_PROPERTY);
+            } else {
+                System.setProperty(STRICT_LINE_PARSING_PROPERTY, old);
+            }
+        }
+    }
+
+    private static void assertLineSeparatorFailure(DecoderResult dr) {
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals(INVALID_LINE_SEPARATOR, dr.cause().getMessage());
+    }
+
+    private static void assertLineSeparatorRejected(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertNotNull(message);
+        assertLineSeparatorFailure(message.getDecoderResult());
+        // Nothing that follows the malformed line is decoded.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    private static void assertChunkHeaderRejected(HttpMessageDecoder decoder, String messageStr) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        // We parse the headers just fine.
+        Assert.assertTrue(message.getDecoderResult().isSuccess());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        // But parsing the chunk must fail.
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        DecoderResult dr = chunk.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals(INVALID_CHUNK_EXTENSION, dr.cause().getMessage());
+        // And nothing is smuggled through.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    private static void assertChunkDelimiterRejected(
+            HttpMessageDecoder decoder, String messageStr, String expectedContent) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.US_ASCII)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        // We parse the headers just fine.
+        Assert.assertTrue(message.getDecoderResult().isSuccess());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        // We parse the content promised by the chunk length.
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.getDecoderResult().isSuccess());
+        Assert.assertEquals(expectedContent, chunk.getContent().toString(CharsetUtil.US_ASCII));
+        // But then parsing the chunk delimiter must fail.
+        chunk = (HttpChunk) channel.readInbound();
+        DecoderResult dr = chunk.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals(INVALID_CHUNK_TERMINATION, dr.cause().getMessage());
+        // And nothing is smuggled through.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
     }
 }
