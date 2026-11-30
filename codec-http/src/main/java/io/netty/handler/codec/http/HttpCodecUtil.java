@@ -135,6 +135,30 @@ final class HttpCodecUtil {
     }
 
     /**
+     * Validate that the given request line token is safe for verbatim encoding to the network.
+     * This does not fully check that the token - HTTP method, version, or URI - is valid and formatted correctly.
+     * Only that the token does not contain characters that would break or
+     * desynchronize HTTP message parsing of the start line wherein the token would be included.
+     * <p>
+     * All control characters ({@code 0x00-0x1F}), SP ({@code 0x20}) and DEL ({@code 0x7F}) are rejected.
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-request-line">RFC 9112, 3.</a>
+     *
+     * @param token The token to check.
+     * @return {@code true} if the token is safe to encode verbatim into the HTTP message output stream,
+     * otherwise {@code false}.
+     */
+    static boolean isEncodingSafeStartLineToken(CharSequence token) {
+        int length = token.length();
+        for (int i = 0; i < length; i ++) {
+            char c = token.charAt(i);
+            if (c <= ' ' || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Checks to see if the transfer encoding in a specified {@link HttpMessage} is chunked
      *
      * @param message The message to check
