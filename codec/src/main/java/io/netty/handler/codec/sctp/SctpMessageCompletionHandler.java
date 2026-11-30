@@ -21,12 +21,40 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundMessageHandlerAdapter;
 import io.netty.channel.socket.SctpMessage;
+import io.netty.handler.codec.CodecException;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAdapter<SctpMessage> {
-    private final Map<Integer, ByteBuf> fragments = new HashMap<Integer, ByteBuf>();
+    private final Map<Integer, List<ByteBuf>> incompleteSctpMessages = new HashMap<Integer, List<ByteBuf>>();
+    private final int maxIncompleteSctpMessages;
+    private final int maxFragments;
+
+    public SctpMessageCompletionHandler() {
+        this(128, 128);
+    }
+
+    /**
+     * Create a new instance.
+     *
+     * @param maxIncompleteSctpMessages the maximum number of incomplete sctp message inflight.
+     * @param maxFragments              the maximum number of fragments per sctp message.
+     */
+    public SctpMessageCompletionHandler(int maxIncompleteSctpMessages, int maxFragments) {
+        if (maxIncompleteSctpMessages <= 0) {
+            throw new IllegalArgumentException(
+                    "maxIncompleteSctpMessages: " + maxIncompleteSctpMessages + " (expected: > 0)");
+        }
+        if (maxFragments <= 0) {
+            throw new IllegalArgumentException(
+                    "maxFragments: " + maxFragments + " (expected: > 0)");
+        }
+        this.maxIncompleteSctpMessages = maxIncompleteSctpMessages;
+        this.maxFragments = maxFragments;
+    }
 
     @Override
     public void messageReceived(ChannelHandlerContext ctx, SctpMessage msg) throws Exception {
@@ -36,36 +64,60 @@ public class SctpMessageCompletionHandler extends ChannelInboundMessageHandlerAd
         final int streamIdentifier = msg.getStreamIdentifier();
         final boolean isComplete = msg.isComplete();
 
-        ByteBuf frag;
-
-        if (fragments.containsKey(streamIdentifier)) {
-            frag = fragments.remove(streamIdentifier);
+        List<ByteBuf> frag = incompleteSctpMessages.get(streamIdentifier);
+        if (frag == null) {
+            // No previous fragments.
+            if (isComplete) {
+                //data chunk is not fragmented
+                fireAssembledMessage(ctx, msg);
+            } else {
+                if (maxIncompleteSctpMessages <= incompleteSctpMessages.size()) {
+                    throw new CodecException(
+                            "Too many incomplete sctp messages in flight: " + maxIncompleteSctpMessages);
+                }
+                //first incomplete message
+                frag = new ArrayList<ByteBuf>();
+                frag.add(byteBuf);
+                incompleteSctpMessages.put(streamIdentifier, frag);
+            }
         } else {
-            frag = Unpooled.EMPTY_BUFFER;
-        }
-
-        if (isComplete && !frag.readable()) {
-            //data chunk is not fragmented
-            fireAssembledMessage(ctx, msg);
-        } else if (!isComplete && frag.readable()) {
-            //more message to complete
-            fragments.put(streamIdentifier, Unpooled.wrappedBuffer(frag, byteBuf));
-        } else if (isComplete && frag.readable()) {
-            //last message to complete
-            fragments.remove(streamIdentifier);
-            SctpMessage assembledMsg = new SctpMessage(
-                    protocolIdentifier,
-                    streamIdentifier,
-                    Unpooled.wrappedBuffer(frag, byteBuf));
-            fireAssembledMessage(ctx, assembledMsg);
-        } else {
-            //first incomplete message
-            fragments.put(streamIdentifier, byteBuf);
+            if (maxFragments <= frag.size()) {
+                throw new CodecException("Too many fragments for sctp message: " + maxFragments);
+            }
+            frag.add(byteBuf);
+            if (isComplete) {
+                // Is complete so remove it.
+                incompleteSctpMessages.remove(streamIdentifier);
+                //last message to complete
+                SctpMessage assembledMsg = new SctpMessage(
+                        protocolIdentifier,
+                        streamIdentifier,
+                        Unpooled.wrappedBuffer(frag.size(), frag.toArray(new ByteBuf[frag.size()])));
+                fireAssembledMessage(ctx, assembledMsg);
+            }
         }
     }
 
     protected void fireAssembledMessage(ChannelHandlerContext ctx, SctpMessage assembledMsg) {
         ctx.nextInboundMessageBuffer().add(assembledMsg);
         ctx.fireInboundBufferUpdated();
+    }
+
+    @Override
+    public void afterRemove(ChannelHandlerContext ctx) throws Exception {
+        incompleteSctpMessages.clear();
+        super.afterRemove(ctx);
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        incompleteSctpMessages.clear();
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+        super.exceptionCaught(ctx, cause);
+        ctx.close();
     }
 }
