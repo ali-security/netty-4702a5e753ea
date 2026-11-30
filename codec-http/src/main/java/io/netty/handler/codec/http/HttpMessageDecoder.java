@@ -103,8 +103,11 @@ import java.util.List;
  * {@code io.netty.handler.codec.http.defaultStrictLineParsing} system property to {@code false} makes the
  * decoder accept lone LF octets as line separators for those lines again. Chunk-size lines and the delimiter
  * that follows each chunk's data must always be terminated by a CR LF octet pair.
+ * When strict line parsing is enabled, only CR LF octets may precede the initial line, if any. When it is
+ * disabled, any ISO control and whitespace characters prior to the initial line are ignored.
  * <p>
- * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-message-format">RFC 9112 Section 2.1</a> and
+ * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-message-format">RFC 9112 Section 2.1</a>,
+ * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-2.2-6">RFC 9112 Section 2.2</a> and
  * <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-chunked-transfer-coding">RFC 9112 Section 7.1</a>.
  *
  * <h3>Extensibility</h3>
@@ -312,6 +315,10 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
                 // The leading run of control characters by itself already exceeds
                 // maxInitialLineLength, surface as an invalid message instead of
                 // letting the exception escape the pipeline.
+                return invalidMessage(e);
+            } catch (IllegalArgumentException e) {
+                // A non CR LF control character precedes the initial line while strict line
+                // parsing is enabled.
                 return invalidMessage(e);
             } finally {
                 checkpoint();
@@ -617,7 +624,20 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<Object, HttpMe
     private void skipControlCharacters(ByteBuf buffer) {
         for (;;) {
             char c = (char) buffer.readUnsignedByte();
-            if (!Character.isISOControl(c) &&
+            if (strictLineParsing) {
+                // Only empty lines (CR LF) may precede the initial line (RFC 9112 Section 2.2). Silently skipping
+                // any other control octet would let an intermediary and this decoder disagree on where the
+                // message starts (request smuggling, CVE-2026-50020).
+                if (c != HttpConstants.CR && c != HttpConstants.LF) {
+                    buffer.readerIndex(buffer.readerIndex() - 1);
+                    if (Character.isISOControl(c)) {
+                        throw new IllegalArgumentException(
+                                "Only CR LF octets may precede the initial line, but received 0x" +
+                                Integer.toHexString(c));
+                    }
+                    break;
+                }
+            } else if (!Character.isISOControl(c) &&
                 !Character.isWhitespace(c)) {
                 buffer.readerIndex(buffer.readerIndex() - 1);
                 break;

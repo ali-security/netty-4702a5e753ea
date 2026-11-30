@@ -1039,6 +1039,57 @@ public class HttpMessageDecoderTest {
         Assert.assertFalse(channel.finish());
     }
 
+    // ---------------------------------------------------------------------
+    // CVE-2026-50020: only CR LF octets may precede the initial line (unless
+    // strict line parsing is turned off). See RFC 9112 Section 2.2.
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void testNonCrlfControlBytesPrecedingStatusLineAreRejected() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer("\r\n\u000b" +
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Length: 0\r\n\r\n", CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertNotNull(response);
+        DecoderResult dr = response.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(String.valueOf(dr.cause()), dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals("Only CR LF octets may precede the initial line, but received 0xb",
+                dr.cause().getMessage());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesPrecedingRequestLineAcceptedWithoutStrictLineParsing() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(newRequestDecoder(false));
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer("\u0000\u0001\r\n\t " +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: localhost\r\n\r\n", CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals("/some/path", request.getUri());
+        Assert.assertEquals("localhost", request.getHeader(HttpHeaders.Names.HOST));
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testLeadingSpacePrecedingRequestLineStillAccepted() {
+        // A space is not an ISO control character: it is left for the initial line parser, as before.
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer("\r\n " +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: localhost\r\n\r\n", CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals(HttpMethod.GET, request.getMethod());
+        Assert.assertEquals("/some/path", request.getUri());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+    }
+
     private static HttpRequestDecoder newRequestDecoder(boolean strictLineParsing) {
         String old = System.setProperty(STRICT_LINE_PARSING_PROPERTY, String.valueOf(strictLineParsing));
         try {
