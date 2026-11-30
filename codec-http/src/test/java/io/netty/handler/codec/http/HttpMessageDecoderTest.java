@@ -415,10 +415,11 @@ public class HttpMessageDecoderTest {
     }
 
     @Test
-    public void testRequestHeaderWithOWSAroundNameAndValue() {
-        // SP / HTAB (OWS) around the header name and value must still be accepted.
+    public void testRequestHeaderWithOWSAroundValue() {
+        // SP / HTAB (OWS) around the header value must still be accepted. OWS between the
+        // header name and the colon is rejected for requests (RFC 7230 section 3.2.4).
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
-                "Host \t:\t netty.io\r\n" +
+                "Host:\t netty.io \t\r\n" +
                 "Content-Length: 1\r\n\r\n" +
                 "b";
         EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
@@ -427,6 +428,22 @@ public class HttpMessageDecoderTest {
         Assert.assertTrue(request.getDecoderResult().isSuccess());
         Assert.assertEquals("netty.io", request.getHeader(HttpHeaders.Names.HOST));
         Assert.assertEquals("b", request.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testResponseHeaderWithOWSAroundNameAndValue() {
+        // SP / HTAB (OWS) around the header name and value is skipped for responses.
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Host \t:\t netty.io\r\n" +
+                "Content-Length: 1\r\n\r\n" +
+                "b";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertTrue(response.getDecoderResult().isSuccess());
+        Assert.assertEquals("netty.io", response.getHeader(HttpHeaders.Names.HOST));
+        Assert.assertEquals("b", response.getContent().toString(CharsetUtil.US_ASCII));
         Assert.assertFalse(channel.finish());
     }
 
@@ -509,6 +526,52 @@ public class HttpMessageDecoderTest {
         responseBuffer.writeByte(controlChar);
         responseBuffer.writeBytes(Unpooled.copiedBuffer(": chunked\r\n\r\n", CharsetUtil.US_ASCII));
         testInvalidResponseHeaders0(responseBuffer);
+    }
+
+    @Test
+    public void testWhitespace() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding : chunked\r\n" +
+                "Host: netty.io\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testWhitespaceTab() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding\t: chunked\r\n" +
+                "Host: netty.io\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testWhitespaceWithContentLength() {
+        // A front-end that ignores "Transfer-Encoding : chunked" frames this request by its
+        // Content-Length; the decoder must reject it rather than switch to chunked decoding.
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: netty.io\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding : chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testResponseWhitespace() {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding : chunked\r\n" +
+                "Host: netty.io\n\r\n" +
+                "0\r\n\r\n";
+
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertFalse(response.getDecoderResult().isFailure());
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, response.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        Assert.assertEquals("netty.io", response.getHeader(HttpHeaders.Names.HOST));
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(chunk.isLast());
+        Assert.assertFalse(channel.finish());
     }
 
     private static Throwable testInvalidHeaders0(String requestStr) {
