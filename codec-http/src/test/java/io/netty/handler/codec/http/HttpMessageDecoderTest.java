@@ -20,6 +20,9 @@ import io.netty.channel.embedded.EmbeddedByteChannel;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.util.CharsetUtil;
 
+import java.util.Arrays;
+import java.util.Collections;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -59,6 +62,24 @@ public class HttpMessageDecoderTest {
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
                 "Content-Length: 1\r\n" +
                 "Connection: close\r\n" +
+                "Content-Length: 0\r\n\r\n" +
+                "b";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testMultipleContentLengthHeadersHttp10() {
+        String requestStr = "GET /some/path HTTP/1.0\r\n" +
+                "Content-Length: 1\r\n" +
+                "Content-Length: 0\r\n\r\n" +
+                "b";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testMultipleContentLengthHeadersHttp09() {
+        String requestStr = "GET /some/path HTTP/0.9\r\n" +
+                "Content-Length: 1\r\n" +
                 "Content-Length: 0\r\n\r\n" +
                 "b";
         testInvalidHeaders0(requestStr);
@@ -134,8 +155,166 @@ public class HttpMessageDecoderTest {
         Assert.assertEquals("Both 'Content-Length: 5' and 'Transfer-Encoding: chunked' found", cause.getMessage());
     }
 
-    private static void testInvalidHeaders0(String requestStr) {
-        testInvalidHeaders0(new HttpRequestDecoder(), requestStr);
+    @Test
+    public void testContentLengthHeaderWithPositiveSign() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: +1\r\n\r\n" +
+                "b";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: +1", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithNegativeSign() {
+        // A negative Content-Length must not be treated as "no body", otherwise the bytes that follow
+        // would be decoded as a second (smuggled) request.
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: -1\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n\r\n";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: -1", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithNegativeValue() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: -10\r\n\r\n" +
+                "GET /smuggled HTTP/1.1\r\n\r\n";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: -10", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithNonNumericValue() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: abc\r\n\r\n" +
+                "b";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: abc", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithTrailingNonNumericValue() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: 1a\r\n\r\n" +
+                "b";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: 1a", cause.getMessage());
+        Assert.assertTrue(cause.getCause() instanceof NumberFormatException);
+    }
+
+    @Test
+    public void testContentLengthHeaderWithEmptyValue() {
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length:\r\n\r\n" +
+                "b";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: ", cause.getMessage());
+    }
+
+    @Test
+    public void testMultipleContentLengthHeadersSameValue() {
+        // Duplicate Content-Length headers are rejected even when their values are identical.
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: 0\r\n" +
+                "Content-Length: 0\r\n\r\n";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Multiple Content-Length values found: [0, 0]", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithSameValueCommaList() {
+        // A comma separated list of identical values is rejected as well.
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Content-Length: 0, 0\r\n\r\n";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Multiple Content-Length values found: [0, 0]", cause.getMessage());
+    }
+
+    @Test
+    public void testContentLengthHeaderWithNegativeValueAndChunked() {
+        // The Content-Length is validated before the Transfer-Encoding: chunked handling kicks in.
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: -1\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+        Throwable cause = testInvalidHeaders0(requestStr);
+        Assert.assertEquals("Content-Length value is not a number: -1", cause.getMessage());
+    }
+
+    @Test
+    public void testResponseContentLengthHeaderWithNegativeValue() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Content-Length: -1\r\n\r\n" +
+                "HTTP/1.1 200 OK\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpResponseDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) channel.readInbound();
+        Assert.assertNotNull(response);
+        DecoderResult dr = response.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertTrue(dr.cause() instanceof IllegalArgumentException);
+        Assert.assertEquals("Content-Length value is not a number: -1", dr.cause().getMessage());
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testValidContentLengthHeaderIsNormalized() {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 01\r\n\r\n" +
+                "b";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        Assert.assertTrue(request.getDecoderResult().isSuccess());
+        Assert.assertEquals("1", request.getHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        Assert.assertEquals("b", request.getContent().toString(CharsetUtil.US_ASCII));
+        Assert.assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNormalizeAndGetContentLengthEmpty() {
+        Assert.assertEquals(-1L, HttpCodecUtil.normalizeAndGetContentLength(
+                Collections.<String>emptyList(), false, false));
+    }
+
+    @Test
+    public void testNormalizeAndGetContentLengthAllowDuplicates() {
+        Assert.assertEquals(42L, HttpCodecUtil.normalizeAndGetContentLength(
+                Arrays.asList("42", "42"), false, true));
+        Assert.assertEquals(42L, HttpCodecUtil.normalizeAndGetContentLength(
+                Arrays.asList("42, 42"), false, true));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testNormalizeAndGetContentLengthAllowDuplicatesDifferentValues() {
+        HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("42", "43"), false, true);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testNormalizeAndGetContentLengthAllowDuplicatesNegativeValues() {
+        HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("-1", "-1"), false, true);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testNormalizeAndGetContentLengthRejectsDuplicates() {
+        HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("42", "42"), false, false);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testNormalizeAndGetContentLengthHttp10RejectsMultipleValues() {
+        HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("1", "0"), true, false);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testNormalizeAndGetContentLengthHttp10RejectsSign() {
+        HttpCodecUtil.normalizeAndGetContentLength(Arrays.asList("+1"), true, false);
+    }
+
+    private static Throwable testInvalidHeaders0(String requestStr) {
+        return testInvalidHeaders0(new HttpRequestDecoder(), requestStr);
     }
 
     private static Throwable testInvalidHeaders0(HttpRequestDecoder decoder, String requestStr) {
