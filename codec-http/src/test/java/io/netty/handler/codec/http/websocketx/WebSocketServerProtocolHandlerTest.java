@@ -23,6 +23,7 @@ import io.netty.channel.ChannelInboundMessageHandlerAdapter;
 import io.netty.channel.ChannelOutboundMessageHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedMessageChannel;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpHeaders.Names;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpRequestDecoder;
@@ -96,7 +97,57 @@ public class WebSocketServerProtocolHandlerTest {
         assertEquals(BAD_REQUEST, response.getStatus());
         assertEquals("not a WebSocket request: missing key", getResponseMessage(response));
     }
-    
+
+    @Test
+    public void testHttpUpgradeRequestWithoutConnectionUpgradeRejected() {
+        for (WebSocketVersion version : new WebSocketVersion[] { WebSocketVersion.V08, WebSocketVersion.V13 }) {
+            assertHandshakeRejected(newUpgradeRequest(version, null, WEBSOCKET.toLowerCase()),
+                    "not a WebSocket request: a |Connection| header must include a token 'Upgrade'");
+            assertHandshakeRejected(newUpgradeRequest(version, "close", WEBSOCKET.toLowerCase()),
+                    "not a WebSocket request: a |Connection| header must include a token 'Upgrade'");
+            assertHandshakeRejected(newUpgradeRequest(version, "Upgrade", null),
+                    "not a WebSocket request: an |Upgrade| header must containing the value 'websocket'");
+            assertHandshakeRejected(newUpgradeRequest(version, "Upgrade", "my_websocket"),
+                    "not a WebSocket request: an |Upgrade| header must containing the value 'websocket'");
+        }
+    }
+
+    @Test
+    public void testHttpUpgradeRequestWithConnectionTokenList() {
+        for (WebSocketVersion version : new WebSocketVersion[] { WebSocketVersion.V08, WebSocketVersion.V13 }) {
+            EmbeddedMessageChannel ch = createChannel(new MockOutboundHandler());
+            ChannelHandlerContext handshakerCtx =
+                    ch.pipeline().context(WebSocketServerProtocolHandshakeHandler.class);
+
+            ch.writeInbound(newUpgradeRequest(version, "keep-alive, Upgrade", WEBSOCKET.toLowerCase()));
+
+            assertEquals(SWITCHING_PROTOCOLS, ((HttpResponse) ch.outboundMessageBuffer().poll()).getStatus());
+            assertNotNull(WebSocketServerProtocolHandler.getHandshaker(handshakerCtx));
+        }
+    }
+
+    private static HttpRequest newUpgradeRequest(WebSocketVersion version, String connection, String upgrade) {
+        HttpRequest req = new WebSocketRequestBuilder().httpVersion(HTTP_1_1)
+                .method(HttpMethod.GET)
+                .uri("/test")
+                .host("server.example.com")
+                .connection(connection)
+                .upgrade(upgrade)
+                .key("dGhlIHNhbXBsZSBub25jZQ==")
+                .build();
+        req.setHeader(Names.SEC_WEBSOCKET_VERSION, version.toHttpHeaderValue());
+        return req;
+    }
+
+    private static void assertHandshakeRejected(HttpRequest req, String message) {
+        EmbeddedMessageChannel ch = createChannel();
+        ch.writeInbound(req);
+
+        HttpResponse response = getHttpResponse(ch);
+        assertEquals(BAD_REQUEST, response.getStatus());
+        assertEquals(message, getResponseMessage(response));
+    }
+
     @Test
     public void testHandleTextFrame() {
         CustomTextFrameHandler customTextFrameHandler = new CustomTextFrameHandler();
