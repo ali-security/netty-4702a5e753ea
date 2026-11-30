@@ -1408,7 +1408,7 @@ public class HttpMessageDecoderTest {
     @Test
     public void mustParseChunkExtensionsWithoutValueRequest() {
         assertChunkLineAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
-                " 1 ;ext;\r\n" +
+                "1 ;ext;\r\n" +
                 "Y\r\n" +
                 "0;last\r\n" +
                 "\r\n");
@@ -1417,7 +1417,7 @@ public class HttpMessageDecoderTest {
     @Test
     public void mustParseChunkExtensionsWithoutValueResponse() {
         assertChunkLineAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD +
-                " 1 ;ext;\r\n" +
+                "1 ;ext;\r\n" +
                 "Y\r\n" +
                 "0;last\r\n" +
                 "\r\n");
@@ -1591,6 +1591,417 @@ public class HttpMessageDecoderTest {
         Assert.assertEquals(0, chunk.getContent().readableBytes());
         Assert.assertNull(channel.readInbound());
         Assert.assertFalse(channel.finish());
+    }
+
+    // ---------------------------------------------------------------------
+    // CVE-2026-93566 / CVE-2026-93574: the chunk size must be strictly
+    // validated. Whitespace around the chunk size, extra tokens after it and
+    // control characters inside it used to be silently truncated, so that
+    // "5 c" was read as "5" and the remaining bytes could be smuggled as a
+    // second request or response.
+    // Backport of netty/netty@161f9ad.
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void mustRejectEmptyChunkSizeRequest() {
+        assertChunkSizeRejectedRequest("");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithTrailingWhitespaceRequest() {
+        assertChunkSizeRejectedRequest("5 ");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceRequest() {
+        assertChunkSizeRejectedRequest(" 5");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndHexDigitRequest() {
+        assertChunkSizeRejectedRequest("5 c");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndTokenRequest() {
+        assertChunkSizeRejectedRequest("5 x");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndHexDigitBeforeChunkExtensionsRequest() {
+        assertChunkSizeRejectedRequest("5 c;foo=bar");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndHexDigitRequest() {
+        assertChunkSizeRejectedRequest("  5 c");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndTokenRequest() {
+        assertChunkSizeRejectedRequest("  5 x");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndHexDigitBeforeChunkExtensionsRequest() {
+        assertChunkSizeRejectedRequest("  5 c;foo=bar");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceBeforeChunkExtensionsRequest() {
+        assertChunkSizeRejectedRequest(" 1 ;ext;");
+    }
+
+    @Test
+    public void mustRejectEmptyChunkSizeResponse() {
+        assertChunkSizeRejectedResponse("");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithTrailingWhitespaceResponse() {
+        assertChunkSizeRejectedResponse("5 ");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceResponse() {
+        assertChunkSizeRejectedResponse(" 5");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndHexDigitResponse() {
+        assertChunkSizeRejectedResponse("5 c");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndTokenResponse() {
+        assertChunkSizeRejectedResponse("5 x");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndHexDigitBeforeChunkExtensionsResponse() {
+        assertChunkSizeRejectedResponse("5 c;foo=bar");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndHexDigitResponse() {
+        assertChunkSizeRejectedResponse("  5 c");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndTokenResponse() {
+        assertChunkSizeRejectedResponse("  5 x");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceAndHexDigitBeforeChunkExtensionsResponse() {
+        assertChunkSizeRejectedResponse("  5 c;foo=bar");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingWhitespaceBeforeChunkExtensionsResponse() {
+        assertChunkSizeRejectedResponse(" 1 ;ext;");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingTabRequest() {
+        assertChunkSizeRejectedRequest("\t5");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithTrailingTabRequest() {
+        assertChunkSizeRejectedRequest("5\t");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNulRequest() {
+        assertChunkSizeRejectedRequest("5\u0000");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNulAndTokenRequest() {
+        assertChunkSizeRejectedRequest("5\u0000x");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithLeadingControlCharacterRequest() {
+        assertChunkSizeRejectedRequest("\u00015");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithVerticalTabRequest() {
+        assertChunkSizeRejectedRequest("5\u000b");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithFormFeedBeforeChunkExtensionsRequest() {
+        assertChunkSizeRejectedRequest("5\u000c;foo=bar");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithUnitSeparatorRequest() {
+        assertChunkSizeRejectedRequest("5\u001f");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithDeleteCharacterRequest() {
+        assertChunkSizeRejectedRequest("5\u007f");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithEveryControlCharacterRequest() {
+        // Every C0 control character (except CR and LF, which end the line) and DEL, before, after and inside
+        // the chunk size, must be rejected instead of being trimmed or truncated.
+        for (char c = 0; c <= 0x7f; c ++) {
+            if (c == '\r' || c == '\n' || (c >= ' ' && c < 0x7f)) {
+                continue;
+            }
+            assertChunkSizeRejectedRequest(c + "5");
+            assertChunkSizeRejectedRequest("5" + c);
+            assertChunkSizeRejectedRequest("5" + c + "c");
+        }
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithEveryControlCharacterResponse() {
+        for (char c = 0; c <= 0x7f; c ++) {
+            if (c == '\r' || c == '\n' || (c >= ' ' && c < 0x7f)) {
+                continue;
+            }
+            assertChunkSizeRejectedResponse(c + "5");
+            assertChunkSizeRejectedResponse("5" + c);
+            assertChunkSizeRejectedResponse("5" + c + "c");
+        }
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonAsciiCharacterRequest() {
+        assertChunkSizeRejectedRequest("5 ");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithBareCarriageReturnRequest() {
+        assertChunkSizeLineSeparatorRejectedRequest("5\rX");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithTrailingBareCarriageReturnRequest() {
+        assertChunkSizeLineSeparatorRejectedRequest("5\r");
+    }
+
+    @Test
+    public void mustRejectLastChunkSizeWithBareCarriageReturnRequest() {
+        assertChunkSizeLineSeparatorRejectedRequest("0\rX");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithPlusSignRequest() {
+        assertChunkSizeRejectedRequest("+5");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithMinusSignRequest() {
+        // "-0" must not be read as the last chunk.
+        assertChunkSizeRejectedRequest("-0");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithHexPrefixRequest() {
+        assertChunkSizeRejectedRequest("0x5");
+    }
+
+    @Test
+    public void mustRejectChunkSizeThatWouldCauseOverflowRequest() {
+        assertChunkSizeRejected(new HttpRequestDecoder(), chunkSizeSmugglingRequest("80000000"),
+                NumberFormatException.class, "Chunk size overflow");
+    }
+
+    @Test
+    public void mustRejectBareCarriageReturnInLastChunkExtensionsRequest() {
+        // The bare CR after the ';' must be rejected by the chunk start line reader, so that the smuggled request
+        // is never decoded.
+        assertChunkSizeLineSeparatorRejectedRequest("0;\rX");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNulResponse() {
+        assertChunkSizeRejectedResponse("5\u0000");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithMinusSignResponse() {
+        assertChunkSizeRejectedResponse("-0");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithBareCarriageReturnResponse() {
+        assertChunkSizeLineSeparatorRejectedResponse("5\rX");
+    }
+
+    @Test
+    public void mustRejectLastChunkSizeWithBareCarriageReturnResponse() {
+        assertChunkSizeLineSeparatorRejectedResponse("0\rX");
+    }
+
+    @Test
+    public void mustRejectBareCarriageReturnInLastChunkExtensionsResponse() {
+        assertChunkSizeLineSeparatorRejectedResponse("0;\rX");
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithWhitespaceAndHexDigitSplitAcrossBuffersRequest() {
+        // The chunk line arrives one octet at a time, so it is re-read on every decode attempt and must still
+        // be rejected once the CR LF pair arrives.
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(new HttpRequestDecoder());
+        writeInboundByteByByte(channel, chunkSizeSmugglingRequest("5 c"));
+        assertChunkSizeRejected(channel, NumberFormatException.class, "chunk size");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithChunkExtensionsRequest() {
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "5;foo=bar", "hello");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithWhitespaceBeforeChunkExtensionsRequest() {
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "5 \t;foo=bar", "hello");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithWhitespaceBeforeChunkExtensionsResponse() {
+        assertChunkSizeAccepted(new HttpResponseDecoder(), CHUNKED_RESPONSE_HEAD, "5\t ;foo=bar", "hello");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithLeadingZerosRequest() {
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "00005", "hello");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithLowerAndUpperCaseHexDigitsRequest() {
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "a", "0123456789");
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "A", "0123456789");
+        assertChunkSizeAccepted(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD, "0F", "0123456789abcde");
+    }
+
+    @Test
+    public void mustParseChunkSizeWithWhitespaceBeforeChunkExtensionsSplitAcrossBuffersRequest() {
+        assertChunkLineAcceptedByteByByte(new HttpRequestDecoder(), CHUNKED_REQUEST_HEAD +
+                "1 \t;foo=bar\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+    }
+
+    private static String chunkSizeSmugglingRequest(String chunkSizeLine) {
+        return "POST / HTTP/1.1\r\n" +
+                "Host: example\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSizeLine + "\r\n" +
+                "GPOST\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: example\r\n" +
+                "\r\n";
+    }
+
+    private static String chunkSizeSmugglingResponse(String chunkSizeLine) {
+        return "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSizeLine + "\r\n" + // malformed chunk size
+                "GPOST\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "HTTP/1.1 200 smuggled\r\n" +
+                "Host: example\r\n" +
+                "\r\n";
+    }
+
+    private static void assertChunkSizeRejectedRequest(String chunkSizeLine) {
+        assertRejectedRequest(chunkSizeLine, NumberFormatException.class, "chunk size");
+    }
+
+    private static void assertChunkSizeRejectedResponse(String chunkSizeLine) {
+        assertRejectedResponse(chunkSizeLine, NumberFormatException.class, "chunk size");
+    }
+
+    private static void assertChunkSizeLineSeparatorRejectedRequest(String chunkSizeLine) {
+        // A bare CR is already rejected by the chunk start line reader, before the chunk size is parsed.
+        assertRejectedRequest(chunkSizeLine, IllegalArgumentException.class, INVALID_CHUNK_EXTENSION);
+    }
+
+    private static void assertChunkSizeLineSeparatorRejectedResponse(String chunkSizeLine) {
+        assertRejectedResponse(chunkSizeLine, IllegalArgumentException.class, INVALID_CHUNK_EXTENSION);
+    }
+
+    private static void assertRejectedRequest(
+            String chunkSizeLine, Class<? extends Exception> expectedCause, String expectedMessage) {
+        HttpRequest request = (HttpRequest) assertChunkSizeRejected(
+                new HttpRequestDecoder(), chunkSizeSmugglingRequest(chunkSizeLine), expectedCause, expectedMessage);
+        // The request headers parse fine.
+        Assert.assertEquals(HttpVersion.HTTP_1_1, request.getProtocolVersion());
+        Assert.assertEquals(HttpMethod.POST, request.getMethod());
+    }
+
+    private static void assertRejectedResponse(
+            String chunkSizeLine, Class<? extends Exception> expectedCause, String expectedMessage) {
+        HttpResponse response = (HttpResponse) assertChunkSizeRejected(
+                new HttpResponseDecoder(), chunkSizeSmugglingResponse(chunkSizeLine), expectedCause, expectedMessage);
+        // The response headers parse fine.
+        Assert.assertEquals(HttpVersion.HTTP_1_1, response.getProtocolVersion());
+        Assert.assertEquals(HttpResponseStatus.OK, response.getStatus());
+    }
+
+    private static HttpMessage assertChunkSizeRejected(HttpMessageDecoder decoder, String messageStr,
+            Class<? extends Exception> expectedCause, String expectedMessage) {
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.ISO_8859_1)));
+        return assertChunkSizeRejected(channel, expectedCause, expectedMessage);
+    }
+
+    private static HttpMessage assertChunkSizeRejected(EmbeddedByteChannel channel,
+            Class<? extends Exception> expectedCause, String expectedMessage) {
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertNotNull(message);
+        Assert.assertTrue(message.getDecoderResult().isSuccess()); // We parse the headers just fine.
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        // But the malformed chunk-size line must be rejected, not truncated at the whitespace.
+        HttpChunk chunk = (HttpChunk) channel.readInbound();
+        Assert.assertNotNull(chunk);
+        DecoderResult dr = chunk.getDecoderResult();
+        Assert.assertTrue(dr.isFailure());
+        Assert.assertEquals(String.valueOf(dr.cause()), expectedCause, dr.cause().getClass());
+        Assert.assertTrue(dr.cause().getMessage(), dr.cause().getMessage().contains(expectedMessage));
+        Assert.assertEquals(0, chunk.getContent().readableBytes());
+        // Nothing after the failed chunk may be surfaced as a chunk or as a second, smuggled message.
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish());
+        Assert.assertNull(channel.readInbound());
+        return message;
+    }
+
+    private static void assertChunkSizeAccepted(
+            HttpMessageDecoder decoder, String head, String chunkSizeLine, String data) {
+        String messageStr = head + chunkSizeLine + "\r\n" + data + "\r\n" + "0\r\n\r\n";
+        EmbeddedByteChannel channel = new EmbeddedByteChannel(decoder);
+        Assert.assertTrue(channel.writeInbound(Unpooled.copiedBuffer(messageStr, CharsetUtil.ISO_8859_1)));
+        HttpMessage message = (HttpMessage) channel.readInbound();
+        Assert.assertTrue(message.getDecoderResult().isSuccess()); // We parse the headers just fine.
+        Assert.assertEquals(HttpHeaders.Values.CHUNKED, message.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        HttpChunk chunk = (HttpChunk) channel.readInbound(); // And we parse the chunk.
+        DecoderResult dr = chunk.getDecoderResult();
+        if (dr.cause() != null) {
+            throw new AssertionError(dr.cause());
+        }
+        Assert.assertTrue(dr.isSuccess());
+        Assert.assertEquals(data, chunk.getContent().toString(CharsetUtil.US_ASCII));
+        HttpChunk last = (HttpChunk) channel.readInbound();
+        Assert.assertTrue(last instanceof HttpChunkTrailer);
+        Assert.assertTrue(last.getDecoderResult().isSuccess());
+        Assert.assertNull(channel.readInbound());
+        Assert.assertFalse(channel.finish()); // And there are no other chunks parsed.
     }
 
     // ---------------------------------------------------------------------
