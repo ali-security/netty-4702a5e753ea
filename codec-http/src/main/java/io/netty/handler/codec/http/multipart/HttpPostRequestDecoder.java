@@ -1185,8 +1185,8 @@ public class HttpPostRequestDecoder {
             }
             try {
                 currentFileUpload = factory.createFileUpload(request, nameAttribute.getValue(),
-                        filenameAttribute.getValue(), contentTypeAttribute.getValue(), mechanism.value(), localCharset,
-                        size);
+                        cleanFilename(filenameAttribute.getValue()), contentTypeAttribute.getValue(), mechanism.value(),
+                        localCharset, size);
             } catch (NullPointerException e) {
                 throw new ErrorDataDecoderException(e);
             } catch (IllegalArgumentException e) {
@@ -1956,8 +1956,30 @@ public class HttpPostRequestDecoder {
                 sb.append(HttpConstants.SP);
             } else if (nextChar == HttpConstants.HT) {
                 sb.append(HttpConstants.SP);
-            } else if (nextChar == HttpConstants.DOUBLE_QUOTE) {
-                // nothing added, just removes it
+            } else if (nextChar == HttpConstants.DOUBLE_QUOTE || nextChar == HttpConstants.BACKSLASH) {
+                // nothing added, just removes double quote and backslash
+            } else if (nextChar < HttpConstants.SP || nextChar == HttpConstants.DEL) {
+                sb.append((char) HttpConstants.SP);
+            } else {
+                sb.append(nextChar);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Clean an already URL-decoded filename from quote, backslash, control and DEL characters
+     *
+     * @return the cleaned filename
+     */
+    private static String cleanFilename(String filename) {
+        StringBuilder sb = new StringBuilder(filename.length());
+        for (int i = 0; i < filename.length(); i++) {
+            char nextChar = filename.charAt(i);
+            if (nextChar == HttpConstants.DOUBLE_QUOTE || nextChar == HttpConstants.BACKSLASH) {
+                // nothing added, just removes double quote and backslash
+            } else if (nextChar < HttpConstants.SP || nextChar == HttpConstants.DEL) {
+                sb.append((char) HttpConstants.SP);
             } else {
                 sb.append(nextChar);
             }

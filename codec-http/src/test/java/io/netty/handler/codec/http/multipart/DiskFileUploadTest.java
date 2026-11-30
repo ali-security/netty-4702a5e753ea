@@ -17,6 +17,7 @@ package io.netty.handler.codec.http.multipart;
 
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpConstants;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpVersion;
@@ -114,6 +115,33 @@ public class DiskFileUploadTest {
             assertNotReadableByOthers(file);
         } finally {
             decoder.cleanFiles();
+        }
+    }
+
+    @Test
+    public void testFilenameCannotContainIllegalCharacters() {
+        byte[] illegalChars = {
+                0x00,
+                HttpConstants.CR,
+                HttpConstants.LF,
+                0x19,
+                HttpConstants.DEL,
+                HttpConstants.DOUBLE_QUOTE,
+                HttpConstants.BACKSLASH
+        };
+        for (byte illegal : illegalChars) {
+            assertIllegalFilename((char) illegal + "f");
+            assertIllegalFilename("f" + (char) illegal + 'f');
+            assertIllegalFilename("f" + (char) illegal);
+        }
+    }
+
+    private static void assertIllegalFilename(String filename) {
+        try {
+            new DiskFileUpload("f", filename, "plain/text", null, null, 0);
+            fail("Expected IllegalArgumentException for filename: " + filename);
+        } catch (IllegalArgumentException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Illegal filename character"));
         }
     }
 

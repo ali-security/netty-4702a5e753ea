@@ -58,10 +58,7 @@ public class DiskFileUpload extends AbstractDiskHttpData implements FileUpload {
 
     @Override
     public void setFilename(String filename) {
-        if (filename == null) {
-            throw new NullPointerException("filename");
-        }
-        this.filename = filename;
+        this.filename = HttpPostBodyUtil.validateFileNameForMultiPart(filename);
     }
 
     @Override

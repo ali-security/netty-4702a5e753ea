@@ -18,6 +18,7 @@ package io.netty.handler.codec.http.multipart;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpChunk;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpTransferEncoding;
@@ -26,6 +27,7 @@ import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder.ErrorDataDec
 import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder.IncompatibleDataDecoderException;
 import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder.TooLongFormFieldException;
 import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder.TooManyFormFieldsException;
+import io.netty.util.CharsetUtil;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -168,5 +170,53 @@ public class HttpPostRequestDecoderTest {
     public void testNonPostRequestRejected() throws Exception {
         HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
         new HttpPostRequestDecoder(req);
+    }
+
+    // Multipart header lines are read one byte per char here, so a non-ASCII filename (the '÷' below)
+    // reaches the decoder percent-encoded and is URL-decoded afterwards.
+    @Test
+    public void testDecodeMustCleanFilenameCharacters() throws Exception {
+        assertEquals("dirfile  ÷.txt",
+                decodeUploadFilename("\" dir\\file\u0000\u007F%C3%B7.txt \""));
+    }
+
+    @Test
+    public void testDecodeMustCleanFilenamePercentEncodedCharacters() throws Exception {
+        assertEquals("dirfile   ÷.txt",
+                decodeUploadFilename("\"%20dir\\file%00%13%7F%C3%B7.txt%20\""));
+    }
+
+    @Test
+    public void testDecodeMustCleanFilenamePercentEncodedCrLf() throws Exception {
+        assertEquals("evil.txt  X-Injected yes",
+                decodeUploadFilename("\"evil.txt%22%0D%0A%5CX-Injected%20yes%7F\""));
+    }
+
+    @Test
+    public void testDecodeKeepsPercentEncodedSeparatorsInFilename() throws Exception {
+        assertEquals("a,b;c=d.txt", decodeUploadFilename("\"a%2Cb%3Bc%3Dd.txt\""));
+    }
+
+    private static String decodeUploadFilename(String filenameParameter) throws Exception {
+        final String boundary = "861fbeab-cd20-470c-9609-d40a0f704466";
+        final String body =
+                "--" + boundary + "\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=" + filenameParameter + "\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "\r\n" +
+                "x\r\n" +
+                "--" + boundary + "--\r\n";
+
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload");
+        req.setHeader(HttpHeaders.Names.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
+        req.setContent(Unpooled.copiedBuffer(body, CharsetUtil.UTF_8));
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+        try {
+            FileUpload upload = (FileUpload) decoder.getBodyHttpData("file");
+            return upload.getFilename();
+        } finally {
+            decoder.cleanFiles();
+        }
     }
 }
