@@ -255,6 +255,87 @@ public class SpdySessionHandlerTest {
         sessionHandler.finish();
     }
 
+    // Verifies the fix for the remote-initiated stream admission DoS: SYN_STREAM frames received
+    // once maxConcurrentStreams remote-initiated streams are active must be refused with
+    // RST_STREAM(REFUSED_STREAM) instead of being accepted unconditionally.
+    private static void testSpdySessionHandlerMaxConcurrentStreams(
+            SpdySessionHandler handler, boolean server, int maxConcurrentStreams) {
+        EmbeddedMessageChannel sessionHandler = new EmbeddedMessageChannel(handler);
+        assertNull(sessionHandler.readOutbound());
+
+        int firstRemoteStreamID = server ? 1 : 2;
+        int remoteStreamID = firstRemoteStreamID;
+        for (int i = 0; i < maxConcurrentStreams; i ++) {
+            SpdySynStreamFrame spdySynStreamFrame = new DefaultSpdySynStreamFrame(remoteStreamID, 0, (byte) 0);
+            spdySynStreamFrame.setUnidirectional(true);
+            assertTrue(sessionHandler.writeInbound(spdySynStreamFrame));
+            assertSame(spdySynStreamFrame, sessionHandler.readInbound());
+            assertNull(sessionHandler.readOutbound());
+            remoteStreamID += 2;
+        }
+
+        // The next remote-initiated stream must be refused rather than accepted unconditionally.
+        SpdySynStreamFrame refusedFrame = new DefaultSpdySynStreamFrame(remoteStreamID, 0, (byte) 0);
+        refusedFrame.setUnidirectional(true);
+        assertFalse(sessionHandler.writeInbound(refusedFrame));
+        assertRstStream(sessionHandler.readOutbound(), remoteStreamID, SpdyStreamStatus.REFUSED_STREAM);
+        assertNull(sessionHandler.readOutbound());
+        assertNull(sessionHandler.readInbound());
+        remoteStreamID += 2;
+
+        // Once an active remote-initiated stream is closed, a new one can be accepted again.
+        sessionHandler.writeInbound(new DefaultSpdyRstStreamFrame(firstRemoteStreamID, SpdyStreamStatus.CANCEL));
+        assertNotNull(sessionHandler.readInbound());
+        assertNull(sessionHandler.readOutbound());
+        SpdySynStreamFrame acceptedFrame = new DefaultSpdySynStreamFrame(remoteStreamID, 0, (byte) 0);
+        acceptedFrame.setUnidirectional(true);
+        assertTrue(sessionHandler.writeInbound(acceptedFrame));
+        assertSame(acceptedFrame, sessionHandler.readInbound());
+        assertNull(sessionHandler.readOutbound());
+
+        sessionHandler.finish();
+    }
+
+    @Test
+    public void testSpdyClientSessionHandlerDefaultMaxConcurrentStreams() {
+        for (int version = SpdyConstants.SPDY_MIN_VERSION; version <= SpdyConstants.SPDY_MAX_VERSION; version ++) {
+            testSpdySessionHandlerMaxConcurrentStreams(new SpdySessionHandler(version, false), false, 100);
+        }
+    }
+
+    @Test
+    public void testSpdyServerSessionHandlerDefaultMaxConcurrentStreams() {
+        for (int version = SpdyConstants.SPDY_MIN_VERSION; version <= SpdyConstants.SPDY_MAX_VERSION; version ++) {
+            testSpdySessionHandlerMaxConcurrentStreams(new SpdySessionHandler(version, true), true, 100);
+        }
+    }
+
+    @Test
+    public void testSpdyClientSessionHandlerCustomMaxConcurrentStreams() {
+        for (int version = SpdyConstants.SPDY_MIN_VERSION; version <= SpdyConstants.SPDY_MAX_VERSION; version ++) {
+            testSpdySessionHandlerMaxConcurrentStreams(new SpdySessionHandler(version, false, 4), false, 4);
+        }
+    }
+
+    @Test
+    public void testSpdyServerSessionHandlerCustomMaxConcurrentStreams() {
+        for (int version = SpdyConstants.SPDY_MIN_VERSION; version <= SpdyConstants.SPDY_MAX_VERSION; version ++) {
+            testSpdySessionHandlerMaxConcurrentStreams(new SpdySessionHandler(version, true, 4), true, 4);
+        }
+    }
+
+    @Test
+    public void testSpdySessionHandlerRejectsNonPositiveMaxConcurrentStreams() {
+        for (int maxConcurrentStreams : new int[] { 0, -1 }) {
+            try {
+                new SpdySessionHandler(SpdyConstants.SPDY_MAX_VERSION, true, maxConcurrentStreams);
+                fail("Expected IllegalArgumentException for " + maxConcurrentStreams);
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().startsWith("maxLocalConcurrentStreams"));
+            }
+        }
+    }
+
     @Test
     public void testSpdyClientSessionHandler() {
         for (int version = SpdyConstants.SPDY_MIN_VERSION; version <= SpdyConstants.SPDY_MAX_VERSION; version ++) {
