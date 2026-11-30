@@ -27,9 +27,12 @@ import io.netty.handler.codec.TooLongFrameException;
  */
 public class SpdyFrameDecoder extends ByteToMessageDecoder<Object> {
 
+    static final int DEFAULT_MAX_NUM_SETTINGS = 64;
+
     private final int spdyVersion;
     private final int maxChunkSize;
     private final int maxHeaderSize;
+    private final int maxNumSettings;
 
     private final SpdyHeaderBlockDecompressor headerBlockDecompressor;
 
@@ -72,6 +75,14 @@ public class SpdyFrameDecoder extends ByteToMessageDecoder<Object> {
      * Creates a new instance with the specified parameters.
      */
     public SpdyFrameDecoder(int version, int maxChunkSize, int maxHeaderSize) {
+        this(version, maxChunkSize, maxHeaderSize, DEFAULT_MAX_NUM_SETTINGS);
+    }
+
+    /**
+     * Creates a new instance with the specified parameters, including the maximum
+     * number of settings a SETTINGS frame may declare.
+     */
+    public SpdyFrameDecoder(int version, int maxChunkSize, int maxHeaderSize, int maxNumSettings) {
         if (version < SpdyConstants.SPDY_MIN_VERSION || version > SpdyConstants.SPDY_MAX_VERSION) {
             throw new IllegalArgumentException(
                     "unsupported version: " + version);
@@ -84,9 +95,14 @@ public class SpdyFrameDecoder extends ByteToMessageDecoder<Object> {
             throw new IllegalArgumentException(
                     "maxHeaderSize must be a positive integer: " + maxHeaderSize);
         }
+        if (maxNumSettings <= 0) {
+            throw new IllegalArgumentException(
+                    "maxNumSettings must be a positive integer: " + maxNumSettings);
+        }
         spdyVersion = version;
         this.maxChunkSize = maxChunkSize;
         this.maxHeaderSize = maxHeaderSize;
+        this.maxNumSettings = maxNumSettings;
         headerBlockDecompressor = SpdyHeaderBlockDecompressor.newInstance(version);
         state = State.READ_COMMON_HEADER;
     }
@@ -161,6 +177,12 @@ public class SpdyFrameDecoder extends ByteToMessageDecoder<Object> {
                 if ((length & 0x07) != 0 || length >> 3 != numEntries) {
                     state = State.FRAME_ERROR;
                     fireInvalidControlFrameException(ctx);
+                    return null;
+                }
+                if (numEntries > maxNumSettings) {
+                    state = State.FRAME_ERROR;
+                    fireProtocolException(ctx, "Invalid SETTINGS Frame (allowed number of settings exceeded: "
+                            + numEntries + " > " + maxNumSettings + ')');
                     return null;
                 }
 
